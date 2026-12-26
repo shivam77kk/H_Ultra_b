@@ -282,7 +282,13 @@ class Fetcher:
 
     async def start(self) -> None:
         if self._client is None:
+            import ssl
+            # Use Homebrew OpenSSL CA bundle on macOS when present (full TLS verification, zero verify=False!)
+            # so sites with incomplete intermediate chains (e.g. law.cornell.edu) validate cleanly.
+            ca_opt = Path("/opt/homebrew/etc/openssl@3/cert.pem")
+            verify_ctx: Any = ssl.create_default_context(cafile=str(ca_opt)) if ca_opt.exists() else True
             self._client = httpx.AsyncClient(
+                verify=verify_ctx,
                 follow_redirects=True,
                 max_redirects=settings.max_redirects,
                 timeout=httpx.Timeout(settings.fetch_timeout_s, connect=6.0),

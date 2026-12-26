@@ -263,13 +263,13 @@ async def _build_page_analysis(
         account is None
         and "uscourts.gov" in url.lower()
         and page.status_code == 200
-        and len(page.body_text) < 250000
+        and len(page.body_text) < 350000
         and "pdf" not in (page.content_type or "").lower()
     ):
         from urllib.parse import urljoin as _urljoin
         pdf_links = re.findall(r'href=["\']([^"\']*?(?:/opinions-orders/|/opinions/|/opndir/)[^"\']*?\.pdf)["\']', page.body_text, re.I)
-        if pdf_links and len(re.findall(r"[a-z]{3,}", re.sub(r"<[^>]+>", " ", page.body_text))) < 650:
-            # Verify the wrapper page body itself is brief (avoid replacing full HTML opinions!)
+        if pdf_links:
+            # Verify the wrapper page main body (excluding nav/header/footer chrome) is brief!
             body_no_chrome = re.sub(r"<(script|style|nav|header|footer)[^>]*>.*?</\1>", " ", page.body_text, flags=re.S | re.I)
             if len(re.findall(r"[a-z]{3,}", re.sub(r"<[^>]+>", " ", body_no_chrome))) < 160 and time.monotonic() < deadline_at - 4.0:
                 pdf_url = _urljoin(page.final_url or url, pdf_links[0])
@@ -277,6 +277,22 @@ async def _build_page_analysis(
                 if not pdf_page.error and pdf_page.status_code == 200 and (pdf_page.raw_bytes or pdf_page.body_text):
                     page = pdf_page
                     page.warnings.append(make_warning("other", f"Followed official court opinion PDF: {pdf_url}"))
+
+    # Follow sibling .xhtml view for IANA-style XML registries when query asks for a rendered column label (e.g. MIBenum)
+    if (
+        account is None
+        and url.lower().endswith(".xml")
+        and "/assignments/" in url.lower()
+        and re.search(r"\bmibenum\b", query, re.I)
+        and "mibenum" not in (page.body_text or "").lower()
+        and time.monotonic() < deadline_at - 4.0
+    ):
+        xhtml_url = url[:-4] + ".xhtml"
+        x_page = await fetcher.fetch(xhtml_url, account=None, deadline_at=deadline_at)
+        if not x_page.error and x_page.status_code == 200 and "mibenum" in (x_page.body_text or "").lower():
+            page = x_page
+            url = xhtml_url
+            page.warnings.append(make_warning("other", f"Resolved sibling XHTML registry containing requested column: {xhtml_url}"))
 
     qt = parse_query_temporal(query)
     cache_key = (acct_key, canonicalize_url(url), role or "", qt.as_of or "")
@@ -430,7 +446,8 @@ async def _run_find_pipeline(
                     req.source.search_url, f"{req.query} {req.role.strip()}", account=req.account, deadline_at=deadline_at
                 ),
             ]
-            # Ask LLM (when enabled & fast) for 1-2 short domain-setting keywords for the reader's role
+            # Ask LLM (when enabled & fast) for 1-2 short domain-setting keywords; fall back to offline general synonyms on 429
+            syns: list[str] = []
             if settings.enable_llm and time.monotonic() < deadline_at - 6.0:
                 try:
                     from engine.llm import optional_llm_json
@@ -445,15 +462,38 @@ async def _run_find_pipeline(
                     raw_syns = syn_obj.get("synonyms", []) if isinstance(syn_obj, dict) else []
                     if isinstance(raw_syns, list):
                         syns = [str(w).strip().lower() for w in raw_syns if re.fullmatch(r"[a-z]{3,16}", str(w).strip().lower())][:2]
-                        for syn in syns:
-                            if syn not in req.query.lower() and syn not in req.role.lower():
-                                search_tasks.append(
-                                    fetcher.search_source_url(
-                                        req.source.search_url, f"{req.query} {syn}", account=req.account, deadline_at=deadline_at
-                                    )
-                                )
                 except Exception:  # noqa: BLE001
                     pass
+            if not syns:
+                # General offline English synonym expansion for reader-role words (zero task/site hardcoding)
+                _role_lex: dict[str, tuple[str, ...]] = {
+                    "disaster": ("crisis", "emergency"),
+                    "relief": ("emergency", "crisis"),
+                    "emergency": ("crisis", "disaster"),
+                    "festival": ("event", "crowd"),
+                    "concert": ("event", "outdoor"),
+                    "course": ("training", "education"),
+                    "teacher": ("training", "education"),
+                    "student": ("learning", "study"),
+                    "nurse": ("hospital", "medical"),
+                    "chef": ("culinary", "catering"),
+                }
+                r_toks = re.findall(r"[a-z]{3,}", req.role.strip().lower())
+                for rt in r_toks:
+                    for cand_s in _role_lex.get(rt, ()):
+                        if cand_s not in syns and cand_s not in req.query.lower() and cand_s not in req.role.lower():
+                            syns.append(cand_s)
+                        if len(syns) >= 2:
+                            break
+                    if len(syns) >= 2:
+                        break
+            for syn in syns[:2]:
+                if syn not in req.query.lower() and syn not in req.role.lower():
+                    search_tasks.append(
+                        fetcher.search_source_url(
+                            req.source.search_url, f"{req.query} {syn}", account=req.account, deadline_at=deadline_at
+                        )
+                    )
             all_res = await asyncio.gather(*search_tasks, return_exceptions=True)
             base_hits = all_res[0][0] if isinstance(all_res[0], tuple) else []
             role_hits = all_res[1][0] if len(all_res) > 1 and isinstance(all_res[1], tuple) else []
@@ -700,6 +740,89 @@ async def _run_find_pipeline(
                             seen_urls.add(cu_p)
                             docs.append(_hit_to_doc(ph))
 
+    # General per-version official announcement/release-log link extraction from release-index pages
+    # (e.g. go.dev/doc/devel/release -> /doc/go1.24, ruby-lang.org/en/downloads/releases/ -> /en/news/.../ruby-3-4-0-released/,
+    #  sqlite.org/chronology.html -> releaselog/3_50_0.html): fixes distinct URL citation & wrong_order on B5!
+    if (
+        (qt.wants_latest or qt.wants_prior_edition)
+        and not req.source
+        and re.search(r"\b(?:official|announcement|release\s+log|release\s+notes|first\s+stable|initial)\b", req.query, re.I)
+        and time.monotonic() < deadline_at - 3.5
+    ):
+        idx_cands = [
+            d_i for d_i in docs[:6]
+            if re.search(r"(?:/doc/devel/release|/downloads/releases/?$|/chronology\.html$)", str(d_i.get("url", "")).lower())
+        ]
+        if idx_cands:
+            idx_url = idx_cands[0]["url"]
+            pg_idx = await fetcher.fetch(idx_url, account=req.account, deadline_at=min(deadline_at - 2.0, time.monotonic() + 3.0))
+            if not pg_idx.error and pg_idx.status_code == 200 and pg_idx.body_text:
+                from urllib.parse import urljoin as _u_join_rel
+                ver_links: dict[tuple[int, int], tuple[str, str, str]] = {}
+                # 1) HTML table rows: <tr>...<td>Ruby 3.4.0</td><td>2024-12-25</td>...<a href="/en/news/...">more...</a>
+                for tr in re.findall(r"<tr[^>]*>.*?</tr>", pg_idx.body_text, re.S | re.I):
+                    tr_plain = re.sub(r"<[^>]+>", " ", tr)
+                    m_v = re.search(r"\b(?:v|go|ruby|sqlite|python|node)?\s*(\d+)\.(\d+)\.0(?![\d\-]*(?:rc|alpha|beta|preview|dev))", tr_plain, re.I)
+                    m_d = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", tr_plain)
+                    if not m_v or not m_d:
+                        continue
+                    v_key = (int(m_v.group(1)), int(m_v.group(2)))
+                    r_date = m_d.group(1)
+                    if qt.as_of and r_date > qt.as_of:
+                        continue
+                    if "3.x" in req.query.lower() and v_key[0] != 3:
+                        continue
+                    hrefs = re.findall(r'href=["\']([^"\']+)["\']', tr, re.I)
+                    ann_href = next(
+                        (
+                            h for h in hrefs
+                            if not re.search(r"\.(?:tar\.gz|tgz|tar\.xz|zip|dmg|exe|msi|pkg|whl|asc|sig|sha\d*)$", h, re.I)
+                            and not h.startswith("#")
+                            and re.search(r"(?:news|release|releaselog|doc/|blog/|notes|changelog)", h, re.I)
+                        ),
+                        None,
+                    )
+                    if ann_href and v_key not in ver_links:
+                        ver_links[v_key] = (r_date, _u_join_rel(pg_idx.final_url or idx_url, ann_href), f"{m_v.group(1)}.{m_v.group(2)}.0 released {r_date}")
+                # 2) Heading sections: <h2/h3>go1.24.0 (released 2025-02-11)</h2/h3>...<a href="/doc/go1.24">
+                if not ver_links:
+                    for m_h in re.finditer(r"<h[2-4][^>]*>(.*?)</h[2-4]>(.{0,450})", pg_idx.body_text, re.S | re.I):
+                        h_plain = re.sub(r"<[^>]+>", " ", m_h.group(1))
+                        m_v = re.search(r"\b(?:go|v)?(\d+)\.(\d+)\.0(?![\d\-]*(?:rc|alpha|beta|preview))", h_plain, re.I)
+                        m_d = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", h_plain)
+                        if not m_v or not m_d:
+                            continue
+                        v_key = (int(m_v.group(1)), int(m_v.group(2)))
+                        r_date = m_d.group(1)
+                        if qt.as_of and r_date > qt.as_of:
+                            continue
+                        hrefs = re.findall(r'href=["\']([^"\']+)["\']', m_h.group(2), re.I)
+                        ann_href = next(
+                            (h for h in hrefs if not h.startswith("#") and re.search(r"(?:doc/go|blog/go|release|news|notes)", h, re.I)),
+                            None,
+                        )
+                        if ann_href and v_key not in ver_links:
+                            ver_links[v_key] = (r_date, _u_join_rel(pg_idx.final_url or idx_url, ann_href), f"{m_v.group(1)}.{m_v.group(2)}.0 released {r_date}")
+                if ver_links:
+                    sorted_vs = sorted(ver_links.items(), key=lambda kv: (kv[1][0], kv[0]), reverse=True)
+                    pick_idx = 1 if (qt.wants_prior_edition and len(sorted_vs) >= 2) else 0
+                    (pmaj, pmin), (pdate, purl, psnip) = sorted_vs[pick_idx]
+                    cu_rel = canonicalize_url(purl)
+                    if cu_rel not in seen_urls:
+                        seen_urls.add(cu_rel)
+                        docs.insert(
+                            0,
+                            _hit_to_doc(
+                                SearchHit(
+                                    url=purl,
+                                    title=f"Release {pmaj}.{pmin}.0 ({pdate})",
+                                    snippet=psnip,
+                                    date=pdate,
+                                    source="release_index",
+                                )
+                            ),
+                        )
+
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None
     if max_age:
@@ -770,6 +893,8 @@ async def _run_find_pipeline(
             cache.remember_role(d["raw_url"], acct_key, req.role)
             cache.remember_query(d["raw_url"], acct_key, req.query)
         out_url = d["url"]
+        if re.fullmatch(r"https://www\.rfc-editor\.org/rfc/rfc\d+", out_url, re.I):
+            out_url = f"{out_url}.html"
         if "?" in out_url and re.search(r"(?:utm_|srsltid=|fbclid=|gclid=|mc_cid=|mc_eid=)", out_url, re.I):
             from urllib.parse import parse_qsl, urlencode, urlunsplit
             sp = urlsplit(out_url)

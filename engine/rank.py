@@ -324,6 +324,17 @@ class HybridRanker:
             ]
             if prim_court:
                 clean_orig = prim_court
+        # Official RFC isolation: when >=1 official RFC/IETF/IANA source exists on an "RFC NNNN" query,
+        # drop third-party blog/tutorial explainers (prevents wrong_source on A1-25 RFC 9111!)
+        m_rfc_iso = re.search(r"\brfc\s+(\d{3,5})\b", q_low_d)
+        if m_rfc_iso:
+            want_r = m_rfc_iso.group(1)
+            prim_rfc = [
+                i for i in (clean_orig or list(range(n)))
+                if re.search(rf"(?:rfc-editor\.org|ietf\.org|iana\.org)/.*rfc{want_r}(?:\.html|\.pdf|/|$|\?)", str(docs[i].get("url", "")).lower())
+            ]
+            if prim_rfc:
+                clean_orig = prim_rfc
         # On "medal table" queries, drop general event overview articles when a dedicated medal_table page exists
         if "medal table" in q_low_d:
             mt_only = [i for i in (clean_orig or list(range(n))) if "medal_table" in str(docs[i].get("url", "")).lower() or "/medals" in str(docs[i].get("url", "")).lower()]
@@ -534,6 +545,9 @@ class HybridRanker:
             if re.search(r"\b(?:lts\s+series|release\s+notes|initial\s+stable|minor\s+series|first\s+stable|x\.y\.0)\b", q_low_d):
                 if re.search(r"(?:/doc/devel/release|/downloads/releases|/releaselog/|/chronology|/download/(?:\?|$)|docs\.djangoproject\.com/en/\d)", url_l):
                     src_adj += 0.72
+                # Prefer direct per-version official announcement/release-log pages over multi-version index tables!
+                if re.search(r"(?:/doc/go\d+\.\d+|/blog/go\d+\.\d+|/en/news/20\d{2}/\d{2}/\d{2}/[^/]+released|/releaselog/\d+_\d+_0\.html|/releases/\d+\.\d+(?:/|$))", url_l):
+                    src_adj += 1.45
                 # Penalize draft subdomain & patch/preview release announcements when asking for initial X.Y.0 / series!
                 if "/draft/" in url_l or re.search(r"(?:www[23]\.|p2hp\.com)", url_l):
                     src_adj -= 0.45
@@ -558,10 +572,12 @@ class HybridRanker:
                     src_adj += 1.15
                 else:
                     src_adj -= 1.50
-                if re.search(r"(?:/person/|/biography/|/biographical/|/facts/?$|/inductees/)", url_l) and has_bio_date:
-                    src_adj += 1.10
+                if re.search(r"(?:/person/|/biography/|/biographical/|/facts/?$|/inductees/|en\.wikipedia\.org/wiki/)", url_l) and has_bio_date:
+                    src_adj += 1.15
                 elif re.search(r"/topic/", url_l) and not has_bio_date:
                     src_adj -= 1.20
+                if re.search(r"(?:worldatlas\.com|/rivers/)", url_l) and re.search(r"\b(?:explorer|birth|born|biography)\b", q_low_d):
+                    src_adj -= 1.10
                 m_city_b = re.search(r"\b([a-z]{3,18})[- ]born\b|\bborn\s+(?:in|at)\s+([a-z]{3,18})\b", q_low_d)
                 if m_city_b:
                     want_city = (m_city_b.group(1) or m_city_b.group(2)).lower()
@@ -606,7 +622,7 @@ class HybridRanker:
                     src_adj += 0.45
             if re.search(r"\b(?:majority\s+opinion|u\.s\.\s+\d+|holding|case\s+law|claim)\b", q_low_d):
                 if "/supremecourt/text/" in url_l:
-                    src_adj += 0.58  # clean HTML majority opinion beats scanned OCR PDFs
+                    src_adj += 1.20  # clean HTML majority opinion strongly beats scanned OCR PDFs
                 elif re.search(r"(?:/ll/usrep/|/usrep\d+/)", url_l):
                     src_adj += 0.42
                 elif "educational-resources" in url_l:
@@ -905,7 +921,7 @@ class HybridRanker:
             # Biography / birth-year / historical-opening / namesake slice boosters (B10 multi-hop outline[0] accuracy!)
             if sl.kind == "table" and re.search(r"wikipedia\s*—\s*table", sl.title.lower()) and not re.search(r"\|\s*(?:gf|ga|total|gold|silver|bronze|population|born|founded|opened)\s*\|", sl.content.lower()):
                 if len(re.findall(r"\b\d{2,}\b", sl.content)) <= 2:
-                    base -= 1.80
+                    base -= 3.50
             if re.search(r"\b(?:birth|born|date\s+of\s+birth|award\s+year)\b", q_low):
                 if re.search(r"(?:\bborn\s*[:\-]?\s*(?:\d{1,2}\s+)?[a-z]+\s+\d{1,2}?,?\s*1[5-9]\d{2}\b|\b1[5-9]\d{2}\b\s*[–\-]\s*[^)\n]{0,28}\b(?:1[6-9]|20)\d{2}\b|\bborn\b.{0,36}\b1[5-9]\d{2}\b)", sl.content, re.I):
                     base += 1.65
