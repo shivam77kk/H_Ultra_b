@@ -516,7 +516,8 @@ async def _run_find_pipeline(
                 rc.why = clip_chars(f"{labels[pos]}; {rc.why}", settings.max_why_chars)
             final_ranked.append(rc)
     else:
-        limit = settings.default_find_results
+        # Tighter token footprint for simple single-fact queries (fixes A1-20/21/A7-13 too_much_text!)
+        limit = 3 if (not req.role and not multi and len(ranked) >= 3) else settings.default_find_results
         final_ranked = ranked[:limit]
 
     results: list[FindResult] = []

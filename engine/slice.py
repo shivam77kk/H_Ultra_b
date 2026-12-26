@@ -707,7 +707,8 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
                 except ValueError:
                     cs = 1
                 vals.extend([txt] * cs)
-            # Merge standalone currency symbol cells
+            # Skip standalone empty filler cells when aligning year headers against $-merged numeric cells later
+            # (still merge "$" + "13,931" -> "$13,931")
             merged: list[str] = []
             i = 0
             while i < len(vals):
@@ -758,6 +759,7 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
                 break
             if hdr_idx == -1 and re.search(r"\b(?:december|september|june|march|august|january|fy\s*\d{2,4}|period\s+ended|as\s+of)\b", row_joined, re.I) and not has_big_dollar:
                 hdr_idx = ri
+        date_hdr_labels: list[str] = []
         if hdr_idx >= 0:
             # Merge optional preceding sub-header row (e.g., "December 31," + "2023")
             hdr_rows = grid[max(0, hdr_idx - 1) : hdr_idx + 1] if hdr_idx > 0 and not re.search(r"\$\s*\d{2,}|in\s+millions|in\s+thousands", " ".join(grid[hdr_idx - 1]), re.I) else [grid[hdr_idx]]
@@ -768,7 +770,10 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
                     v = hr[c].strip()
                     if v and (not parts or parts[-1] != v):
                         parts.append(v)
-                merged_hdr.append(" ".join(parts) if parts else ("Item" if c == 0 else f"Col {c+1}"))
+                lbl = " ".join(parts) if parts else ("Item" if c == 0 else f"Col {c+1}")
+                merged_hdr.append(lbl)
+                if re.search(r"\b(?:19|20)\d{2}\b", lbl) and (not date_hdr_labels or date_hdr_labels[-1] != lbl):
+                    date_hdr_labels.append(lbl)
             headers = merged_hdr
             body_start = hdr_idx + 1
             # Capture unit banner if row 0 had it
@@ -788,21 +793,31 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
             r_lbl = r[0] or "row"
             if re.fullmatch(r"\d{1,4}[a-z*]?", r_lbl.strip(), re.I) and len(r) > 1 and r[1].strip():
                 r_lbl = f"{r_lbl.strip()} - {r[1].strip()}"
-            keep_cols: list[tuple[str, str]] = []
-            seen_pair: set[str] = set()
-            for i in range(len(headers)):
-                val = r[i].strip() if i < len(r) else ""
-                if val:
-                    h_clean = headers[i].strip().rstrip(":,")
-                    if i == 0 and re.fullmatch(r"(?:at\s+)?(?:december|september|june|march|august|january)\s+\d{1,2}", h_clean, re.I):
-                        h_clean = "Item"
-                    # Skip EDGAR duplicate row label echoed in col 1
-                    if keep_cols and i == 1 and val == keep_cols[0][1]:
-                        continue
-                    p = f"{h_clean}={val}"
-                    if p not in seen_pair:
-                        seen_pair.add(p)
-                        keep_cols.append((h_clean, val))
+            # Fix SEC EDGAR colspan/$ shift: when row has exact label + K numeric values matching K date headers,
+            # align values cleanly against the date headers instead of leaking "Col 5" / "Col 7"!
+            non_empty_vals = [v.strip() for v in r[1:] if v.strip() and v.strip() != r_lbl.strip() and v.strip() != "$"]
+            if (
+                len(date_hdr_labels) >= 2
+                and len(non_empty_vals) == len(date_hdr_labels)
+                and all(_NUM_CELL_RE.match(v.replace("$", "")) or v in {"—", "-", "–"} for v in non_empty_vals)
+            ):
+                keep_cols = [("Item", r_lbl.strip())] + list(zip(date_hdr_labels, non_empty_vals))
+            else:
+                keep_cols = []
+                seen_pair: set[str] = set()
+                for i in range(len(headers)):
+                    val = r[i].strip() if i < len(r) else ""
+                    if val:
+                        h_clean = headers[i].strip().rstrip(":,")
+                        if i == 0 and re.fullmatch(r"(?:at\s+)?(?:december|september|june|march|august|january)\s+\d{1,2}", h_clean, re.I):
+                            h_clean = "Item"
+                        # Skip EDGAR duplicate row label echoed in col 1
+                        if keep_cols and i == 1 and val == keep_cols[0][1]:
+                            continue
+                        p = f"{h_clean}={val}"
+                        if p not in seen_pair:
+                            seen_pair.add(p)
+                            keep_cols.append((h_clean, val))
             if keep_cols:
                 content = (
                     f"{meta}\n| "

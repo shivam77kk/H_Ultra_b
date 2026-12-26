@@ -513,6 +513,49 @@ def test_v82_www_dedup_edgar_suffix_pep_priority_and_initial_release() -> None:
     assert "3.4.0" in pa_rel.slices[top_rel[0]].content
 
 
+def test_v9_edgar_shift_align_underscore_locale_cjk_and_10q_title_filter() -> None:
+    """Regression V9: EDGAR $-merge column shift aligns years, _fr_fr/CJK/10-Q title dropped, workers-ai demoted."""
+    from engine.slice import _fast_large_html_slices
+
+    # 1. EDGAR colspan/$ merge alignment must map 2023 -> $34,704 and 2022 -> $13,931 (NO "Col 5"!)
+    html = """<html><body><table>
+      <tr><td>(In millions)</td><td></td><td></td><td></td><td></td></tr>
+      <tr><td>June 30,</td><td colspan="2">2023</td><td colspan="2">2022</td></tr>
+      <tr><td>Cash and cash equivalents</td><td>$</td><td>34,704</td><td>$</td><td>13,931</td></tr>
+    </table></body></html>"""
+    sl = _fast_large_html_slices(html, "https://sec.gov/Archives/edgar/data/789019/x/msft-20230630.htm", "2023-06-30", "", doc_title="10-K")
+    assert len(sl) == 1
+    assert "Col 5" not in sl[0].content
+    assert "2023" in sl[0].content and "2022" in sl[0].content
+    assert "$34,704" in sl[0].content and "$13,931" in sl[0].content
+
+    # 2. Underscore locale (fr_fr), CJK non-English page, and 10-Q title/snippet dropped
+    r = HybridRanker()
+    docs_cf = [
+        {"url": "https://developers.cloudflare.com/workers-ai/platform/pricing/", "title": "Workers AI Pricing", "text": "Cloudflare Workers AI pricing"},
+        {"url": "https://developers.cloudflare.com/workers/platform/pricing/", "title": "Workers Pricing", "text": "Cloudflare Workers paid plan pricing"},
+    ]
+    assert "/workers/platform/pricing/" in docs_cf[r.rank_documents("Cloudflare Workers paid plan", docs_cf, role="finance")[0].index]["url"]
+
+    docs_en = [
+        {"url": "https://docs.aws.amazon.com/fr_fr/lambda/latest/dg/limits.html", "title": "Limits", "text": "AWS Lambda limits"},
+        {"url": "https://docs.cloud.google.com/run/docs/tips/services-cost-optimization", "title": "成本优化", "text": "在控制台设置预算支出上限并监控所有资源类型的费用情况"},
+        {"url": "https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html", "title": "Lambda quotas", "text": "AWS Lambda memory and concurrency quotas"},
+    ]
+    res_en = r.rank_documents("AWS Lambda quotas", docs_en, role="engineering")
+    assert len(res_en) == 1
+    assert "gettingstarted-limits.html" in docs_en[res_en[0].index]["url"]
+
+    docs_10q = [
+        {"url": "https://sec.gov/Archives/edgar/data/1/000123000001/x-20231231.htm", "title": "Form 10-Q Balance Sheets", "text": "10-Q quarterly report balance sheet"},
+        {"url": "https://sec.gov/Archives/edgar/data/1/000123000002/x-20230630.htm", "title": "Form 10-K Balance Sheets", "text": "10-K annual report balance sheet"},
+    ]
+    res_10q = r.rank_documents("Company FY2023 Form 10-K Balance Sheets", docs_10q)
+    assert len(res_10q) == 1
+    assert "20230630" in docs_10q[res_10q[0].index]["url"]
+
+
+
 
 
 

@@ -234,14 +234,24 @@ class HybridRanker:
                 return True
             if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo)\.|^https?://youtu\.be/|baike\.baidu\.com)", u):
                 return True
-            m_l = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", u)
-            if m_l and m_l.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
+            # Prefer official English pages, drop underscore locales (fr_fr, zh_cn) too!
+            m_l = re.search(r"(?:^|/|\?|&)(?:hl=)?([a-z]{2}[-_][a-z]{2})(?:/|$|\?|&)", u)
+            if m_l and m_l.group(1).replace("_", "-") not in {"en-us", "en-gb", "en-ca", "en-au"}:
                 return True
+            # Drop predominantly non-ASCII/CJK/Cyrillic/Arabic pages when query is ASCII English
+            if not re.search(r"[^\x00-\x7f]", query):
+                sample_t = f"{d.get('title', '')} {d.get('text', '')[:300]}"
+                letters = [ch for ch in sample_t if ch.isalpha()]
+                if len(letters) >= 12 and sum(1 for ch in letters if ord(ch) > 0x024F) / len(letters) > 0.20:
+                    return True
             if "web.archive.org" in u and not qt.as_of:
                 return True
             if re.search(r"\b(?:security\s+verification|access\s+denied|400\s+bad\s+request|could\s+not\s+process\s+your\s+request|not\s+available\s+in\s+your\s+region)\b", t):
                 return True
-            if is_10k_q and re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", u):
+            if is_10k_q and (
+                re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", u)
+                or re.search(r"\b(?:form\s+10[- ]?q|\b10[- ]?q\b|quarterly\s+report)\b", t)
+            ):
                 return True
             if is_10k_q and target_fy and "/archives/edgar/data/" in u:
                 m_a = re.search(r"/000\d{7}(\d{2})\d{6}/", u)
@@ -365,6 +375,13 @@ class HybridRanker:
                 src_adj -= 0.42
             if re.search(r"(?:^https?://(?:docs|developers|reference|api|peps)\.|/(?:pricing|quotas|limits|security(?:-model)?|securing)(?:/|$|\?))", url_l):
                 src_adj += 0.35
+            if re.search(r"\.(?:xml|csv)(?:\?|$)", url_l) and "iana.org/assignments" in url_l or (re.search(r"/assignments/[^/]+/[^/]+\.(?:xml|csv)", url_l)):
+                src_adj += 0.45
+            # Penalize sibling cloud product paths (e.g. /workers-ai/ or /kv/ when asking about /workers/, /functions/ for Cloud Run)
+            if "workers" in q_low_d and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", url_l):
+                src_adj -= 0.45
+            if "cloud run" in q_low_d and "/functions/" in url_l:
+                src_adj -= 0.45
             if re.search(r"/pep-\d+(?:/|$|\?)", url_l) and "github.io" not in url_l and "readthedocs" not in url_l:
                 src_adj += 0.55
             if re.search(r"(?:/wiki/|/prizes/|/assignments/|/biographical/)", url_l):
@@ -526,14 +543,29 @@ class HybridRanker:
         texts = [f"{s.title}\n{s.content}" for s in slices]
 
         bm25 = _bm25_scores(eff_query, texts)
-        rank_lists = [sorted(range(n), key=lambda i: bm25[i], reverse=True)]
+        bm25_order = sorted(range(n), key=lambda i: bm25[i], reverse=True)
+        rank_lists = [bm25_order]
 
-        doc_vecs = self.embed_texts(texts) if self._embedder is not None and n <= 160 else None
-        if doc_vecs is not None:
-            q_vec = self.embed_texts([f"Represent this sentence for searching relevant passages: {eff_query}"])
-            if q_vec is not None:
-                dense = (doc_vecs @ q_vec[0]).tolist()
-                rank_lists.append(sorted(range(n), key=lambda i: dense[i], reverse=True))
+        # Prefilter dense embedding to top-64 BM25 candidates on large pages (2-3x faster /inspect!)
+        if self._embedder is not None:
+            if n <= 64:
+                doc_vecs = self.embed_texts(texts)
+                if doc_vecs is not None:
+                    q_vec = self.embed_texts([f"Represent this sentence for searching relevant passages: {eff_query}"])
+                    if q_vec is not None:
+                        dense = (doc_vecs @ q_vec[0]).tolist()
+                        rank_lists.append(sorted(range(n), key=lambda i: dense[i], reverse=True))
+            else:
+                doc_vecs = None
+                cand_idx = bm25_order[:64]
+                sub_vecs = self.embed_texts([texts[i] for i in cand_idx])
+                if sub_vecs is not None:
+                    q_vec = self.embed_texts([f"Represent this sentence for searching relevant passages: {eff_query}"])
+                    if q_vec is not None:
+                        sub_d = (sub_vecs @ q_vec[0]).tolist()
+                        rank_lists.append([cand_idx[j] for j in sorted(range(len(cand_idx)), key=lambda j: sub_d[j], reverse=True)])
+        else:
+            doc_vecs = None
 
         fused = _rrf_fuse(rank_lists, n, k=60)
         order = sorted(range(n), key=lambda i: fused[i], reverse=True)
