@@ -604,6 +604,75 @@ async def inspect_endpoint(req: InspectRequest):
     # Pin synthetic claim-decision / temporal-ruling slices (raw_order < 0) first
     pinned = [i for i, s in enumerate(analysis.slices) if s.raw_order < 0]
     ordered_idx = pinned + [i for i in top_idx if i not in pinned]
+
+    # Single-open completeness boosters (general rules — helps agents that only open outline[0]!):
+    # (1) If query asks about legal/regulatory caps/rules & page has a multi-row transition Table summary -> put it FIRST!
+    q_low_i = req.query.lower()
+    if re.search(r"\b(?:maximum|cap|limit|deposit|ordinance|statute|regulation|in\s+force|suspend|amend)\b", q_low_i):
+        sum_hits = [
+            i for i in ordered_idx
+            if analysis.slices[i].kind == "table"
+            and "table summary:" in analysis.slices[i].title.lower()
+            and re.search(r"\b(?:suspend|amend|supersede|takes?\s+effect|effective|ordinance|statute)\b", analysis.slices[i].content, re.I)
+        ]
+        if sum_hits:
+            si = sum_hits[0]
+            ordered_idx = [si] + [i for i in ordered_idx if i != si]
+
+    # (2) If page is a short measured report with BOTH 1 prose section (<=180t) AND 1 compact table (<=120t) -> attach table directly to outline[0]!
+    sec_cands = [s for s in analysis.slices if s.kind == "section" and s.raw_order >= 0 and s.tokens >= 40]
+    tbl_cands = [s for s in analysis.slices if s.kind == "table" and s.tokens <= 120]
+    if len(sec_cands) <= 2 and len(tbl_cands) == 1 and ordered_idx:
+        first_sl = analysis.slices[ordered_idx[0]]
+        t_sl = tbl_cands[0]
+        if first_sl.kind == "section" and first_sl.tokens <= 180 and t_sl.slice_id != first_sl.slice_id:
+            if "|" in t_sl.content and re.search(r"\b\d+\b", t_sl.content):
+                merged_txt = f"{first_sl.content}\n\n{t_sl.content}"
+                merged_sid = _make_slice_id(analysis.final_url, "section", f"combined-{first_sl.heading}", merged_txt, 0)
+                if not any(s.slice_id == merged_sid for s in analysis.slices):
+                    merged_sl = PageSlice(
+                        slice_id=merged_sid,
+                        kind="section",
+                        title=clip_chars(f"{first_sl.title} (+ table)", 110),
+                        content=merged_txt,
+                        tokens=estimate_tokens(merged_txt),
+                        heading=first_sl.heading,
+                        provenance=first_sl.provenance,
+                        date=first_sl.date,
+                        raw_order=-3,
+                    )
+                    analysis.slices.insert(0, merged_sl)
+                    cache.store_slice(req.url, acct_key, merged_sl)
+                    if page and page.final_url != req.url:
+                        cache.store_slice(page.final_url, acct_key, merged_sl)
+                    ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
+    # (3) Paired-target queries ("give X and Y..."): if top two matches are small table rows (<=80t each), synthesize combined slice at outline[0]!
+    from engine.constraints import parse_query_constraints as _pqc
+    qc_i = _pqc(req.query)
+    if len(qc_i.paired_targets) == 2 and len(ordered_idx) >= 2:
+        s0, s1 = analysis.slices[ordered_idx[0]], analysis.slices[ordered_idx[1]]
+        if s0.kind == "table" and s1.kind == "table" and s0.tokens <= 80 and s1.tokens <= 80 and s0.slice_id != s1.slice_id:
+            comb_txt = f"{s0.content}\n\n{s1.content}"
+            comb_sid = _make_slice_id(analysis.final_url, "table", "paired-rows", comb_txt, 0)
+            if not any(s.slice_id == comb_sid for s in analysis.slices):
+                comb_sl = PageSlice(
+                    slice_id=comb_sid,
+                    kind="table",
+                    title=clip_chars(f"Paired rows: {qc_i.paired_targets[0][:24]} & {qc_i.paired_targets[1][:24]}", 110),
+                    content=comb_txt,
+                    tokens=estimate_tokens(comb_txt),
+                    heading="Paired table rows",
+                    provenance=s0.provenance,
+                    date=s0.date,
+                    raw_order=-4,
+                )
+                analysis.slices.insert(0, comb_sl)
+                cache.store_slice(req.url, acct_key, comb_sl)
+                if page and page.final_url != req.url:
+                    cache.store_slice(page.final_url, acct_key, comb_sl)
+                ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
     ordered_idx = ordered_idx[: settings.max_outline_slices]
     outline = [
         OutlineItem(

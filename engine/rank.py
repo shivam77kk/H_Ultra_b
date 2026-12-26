@@ -241,7 +241,7 @@ class HybridRanker:
         top_k = fused_order[: min(30, n)]
         if self._reranker is not None and len(top_k) > 1:
             if role and role.strip():
-                # Cross-encoder jointly attends to (role, doc) — far sharper than single-word bi-encoder cosine!
+                # Gate below already rejects zero-overlap off-topic docs, so CE can focus cleanly on reader role!
                 ce_query = f"{role.strip()}"
                 ce_weight = 1.15
             else:
@@ -266,6 +266,12 @@ class HybridRanker:
 
         max_fused = max(fused) if max(fused) > 0 else 1.0
         qc = parse_query_constraints(query)
+        q_core_toks = {t for t in tokenize_bm25(query) if len(t) >= 3}
+        any_has_q_overlap = any(
+            bool(q_core_toks & set(tokenize_bm25(f"{d.get('title','')} {d.get('text','')}"))) for d in docs
+        ) if q_core_toks else False
+        q_yr_match = re.search(r"\b(?:FY)?(20\d{2})\b", query, re.I)
+        target_fy = int(q_yr_match.group(1)) if q_yr_match else None
         for i, d in enumerate(docs):
             ev = assess_evidence(
                 d.get("text", ""),
@@ -291,12 +297,40 @@ class HybridRanker:
             src_adj = 0.0
             if re.search(r"(?:/archives/edgar/data/|/supremecourt/text/|/usrep/|/register(?:/|$|\?)|/ordinance|/statute|/legislation|medal_table|final_standings)", url_l):
                 src_adj += 0.24
+            if re.search(r"^https?://(?:developers|docs|reference|api)\.", url_l):
+                src_adj += 0.28
             if re.search(r"\.(?:gov|edu)(?:/|$)", url_l):
                 src_adj += 0.12
             if re.search(r"(?:/study-notes/|/document/\d+/|study\s+notes|uploaded\s+by|answer\s+key|flashcard)", f"{url_l} {t_low}"):
                 src_adj -= 0.34
-            if re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d) and re.search(r"10[-_]?q\b", url_l):
-                src_adj -= 0.32
+            # Demote social/mirror/talk/non-English localized paths (general patterns!)
+            if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track)", url_l):
+                src_adj -= 0.65
+            if "web.archive.org" in url_l and not qt.as_of:
+                src_adj -= 0.45
+            m_loc = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", url_l)
+            if m_loc and m_loc.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
+                src_adj -= 0.60
+            # Query-term relevance gate (only demotes completely off-topic docs with ZERO query overlap, e.g. EVCS for "mobile kitchen"!)
+            if role and role.strip() and q_core_toks and any_has_q_overlap:
+                d_toks = set(tokenize_bm25(f"{d.get('title','')} {re.sub(r'[^a-z0-9]+', ' ', url_l)} {d.get('text','')}"))
+                if not (q_core_toks & d_toks):
+                    src_adj -= 0.85
+            if re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d):
+                if re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", url_l):
+                    src_adj -= 0.48
+                if target_fy and "/archives/edgar/data/" in url_l:
+                    m_acc = re.search(r"/000\d{7}(\d{2})\d{6}/", url_l)
+                    if m_acc:
+                        f_yr = 2000 + int(m_acc.group(1))
+                        if f_yr in {target_fy, target_fy + 1}:
+                            src_adj += 0.38
+                        elif abs(f_yr - target_fy) >= 2:
+                            src_adj -= 0.35
+                elif target_fy:
+                    m_fy = re.search(r"20(\d{2})\d{4}\.htm", url_l)
+                    if m_fy and int(f"20{m_fy.group(1)}") != target_fy:
+                        src_adj -= 0.25
             if re.search(r"\b(?:final\s+standings|all\s+rounds|overall\s+medal)\b", q_low_d) and re.search(r"_final(?:/|$)", url_l) and "standings" not in url_l:
                 src_adj -= 0.28
             if re.search(r"\b(?:maximum|cap|limit|ordinance|statute|regulation|deposit|in\s+force|law)\b", q_low_d):

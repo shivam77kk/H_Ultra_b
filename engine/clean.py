@@ -52,13 +52,25 @@ def fast_strip_boilerplate(html: str) -> str:
         for node in tree.css(tag):
             node.decompose()
 
-    # Remove chrome header only if it does not hold the page's h1
+    # Remove site-chrome header only if it does not hold the page's h1 and is NOT inside article/section/main/li
     for hdr in tree.css("header"):
-        if hdr.css_first("h1") is None:
-            cls = hdr.attributes.get("class") or ""
-            role = hdr.attributes.get("role") or ""
-            if role == "banner" or "site" in cls.lower() or "nav" in cls.lower() or "global" in cls.lower() or len(hdr.text(strip=True)) < 300:
-                hdr.decompose()
+        if hdr.css_first("h1") is not None:
+            continue
+        anc = hdr.parent
+        inside_content = False
+        for _ in range(3):
+            if anc is None:
+                break
+            if anc.tag in {"article", "section", "li", "blockquote"}:
+                inside_content = True
+                break
+            anc = anc.parent
+        if inside_content:
+            continue
+        cls = hdr.attributes.get("class") or ""
+        role = hdr.attributes.get("role") or ""
+        if role == "banner" or "site" in cls.lower() or "nav" in cls.lower() or "global" in cls.lower() or len(hdr.text(strip=True)) < 300:
+            hdr.decompose()
 
     # Remove boilerplate class/id wrappers (careful never to drop main/article/body/table containers)
     for node in tree.css("[class], [id], [role]"):

@@ -1016,20 +1016,25 @@ def analyze_page(
         cur_accepted = False
 
     body = soup.body or soup
-    # Preserve short author/role/date labels inside forum posts (e.g. "Tidepool staff · 5 December 2026")
+    # Preserve short author/role/date labels inside forum posts (from <header>, .meta, <time>, etc.)
     for post_el in body.find_all(["article", "div", "li"]):
         p_cls = " ".join(post_el.get("class") or []) if isinstance(post_el.get("class"), list) else str(post_el.get("class") or "")
-        if not re.search(r"\b(?:post|reply|comment|message)\b", p_cls, re.I):
-            continue
-        if len(p_cls) > 120:
+        if not re.search(r"\b(?:post|reply|comment|message)\b", p_cls, re.I) or len(p_cls) > 120:
             continue
         meta_bits: list[str] = []
-        for child in post_el.find_all(["span", "div", "time", "strong", "b", "em"], recursive=True):
-            c_cls = " ".join(child.get("class") or []) if isinstance(child.get("class"), list) else str(child.get("class") or "")
-            if child.name == "time" or re.search(r"\b(?:author|user|username|handle|role|badge|staff|meta|date|timestamp|byline)\b", c_cls, re.I):
-                bt = _clean_cell_text(child.get_text(" ", strip=True))
-                if 2 <= len(bt) <= 60 and bt not in meta_bits:
-                    meta_bits.append(bt)
+        hdr_el = post_el.find("header", recursive=False)
+        if hdr_el is not None:
+            ht = _clean_cell_text(hdr_el.get_text(" ", strip=True))
+            if 2 <= len(ht) <= 80:
+                meta_bits.append(ht)
+            hdr_el.decompose()
+        else:
+            for child in post_el.find_all(["span", "div", "time", "strong", "b", "em"], recursive=True):
+                c_cls = " ".join(child.get("class") or []) if isinstance(child.get("class"), list) else str(child.get("class") or "")
+                if child.name == "time" or re.search(r"\b(?:author|user|username|handle|role|badge|staff|meta|date|timestamp|byline)\b", c_cls, re.I):
+                    bt = _clean_cell_text(child.get_text(" ", strip=True))
+                    if 2 <= len(bt) <= 60 and bt not in meta_bits:
+                        meta_bits.append(bt)
         if meta_bits:
             first_p = post_el.find("p", recursive=True)
             header_line = " · ".join(meta_bits[:3])

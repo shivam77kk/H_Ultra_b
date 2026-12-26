@@ -238,3 +238,50 @@ def test_meta_refresh_redirect_is_followed() -> None:
             await f.close()
 
     asyncio.run(_run())
+
+
+def test_article_header_author_preserved_after_clean() -> None:
+    """Regression: fast_strip_boilerplate must NOT strip <header> inside <article class='post'>."""
+    html = """
+    <html><body><header><nav>Global Nav</nav></header><main>
+      <h1>Pump trips after 20 minutes, page 2</h1>
+      <article class="post"><header><strong>Tidepool staff</strong> <span>5 December 2026</span></header>
+        <p>Reply 12. Do not raise the overload setting. The cause is a clogged strainer basket.</p>
+      </article>
+      <article class="post"><header><strong>maker1</strong> <span>6 December 2026</span></header>
+        <p>Reply 14. Emptying the basket fixed it at 11 A.</p>
+      </article>
+    </main></body></html>
+    """
+    pa = analyze_page(html, "https://example.test/t/1?page=2")
+    joined = "\n".join(s.content for s in pa.slices)
+    assert "Tidepool staff" in joined
+    assert "maker1" in joined
+    assert "Global Nav" not in joined
+
+
+def test_query_relevance_gate_and_locale_social_10q_demotion() -> None:
+    """Regression: off-topic role hits, /nl-nl/, /posts/, /fb-answers/, and 10-Q/Q1 earnings must drop."""
+    ranker = HybridRanker()
+    docs_b9 = [
+        {"url": "https://iir.example/evcs", "title": "Disaster Coordinator EVCS", "text": "Emergency voice communication system for a disaster relief coordinator."},
+        {"url": "https://iir.example/mk", "title": "Mobile Kitchen Relief", "text": "A mobile kitchen trailer deployed during emergency disaster relief feeding."},
+    ]
+    r_b9 = ranker.rank_documents("what is a mobile kitchen", docs_b9, role="disaster relief coordinator")
+    assert docs_b9[r_b9[0].index]["url"].endswith("/mk")
+
+    docs_cf = [
+        {"url": "https://www.linkedin.com/posts/someone_workers", "title": "Workers paid plan", "text": "Cloudflare Workers paid plan post"},
+        {"url": "https://www.cloudflare.com/nl-nl/plans/pricing", "title": "Workers paid plan", "text": "Cloudflare Workers paid plan"},
+        {"url": "https://developers.cloudflare.com/workers/platform/pricing/", "title": "Workers pricing", "text": "Cloudflare Workers paid plan pricing"},
+    ]
+    r_cf = ranker.rank_documents("Cloudflare Workers paid plan", docs_cf, role="finance")
+    assert docs_cf[r_cf[0].index]["url"].startswith("https://developers.cloudflare.com/")
+
+    docs_10k = [
+        {"url": "https://www.sec.gov/Archives/edgar/data/50863/000005086322000037/q322_earnings.htm", "title": "Q3 2022 Earnings", "text": "Intel Q3 2022 balance sheet total current assets"},
+        {"url": "https://www.sec.gov/Archives/edgar/data/50863/000005086323000006/intc-20221231.htm", "title": "FY2022 Form 10-K", "text": "Intel Corporation FY2022 Form 10-K total current assets"},
+    ]
+    r_10k = ranker.rank_documents("Intel Corporation FY2022 Form 10-K Consolidated Balance Sheets", docs_10k)
+    assert "20221231" in docs_10k[r_10k[0].index]["url"]
+
