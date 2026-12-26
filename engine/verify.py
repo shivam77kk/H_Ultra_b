@@ -104,6 +104,8 @@ class ClaimVerdict:
     def format_banner(self) -> str:
         if not self.is_claim_check or not self.deciding_sentence:
             return ""
+        if self.stance == "unclear" and self.confidence < 0.40:
+            return self.deciding_sentence
         role_label = self.deciding_role.capitalize()
         return f"[Claim check: {self.stance.upper()} | {role_label}] {self.deciding_sentence}"
 

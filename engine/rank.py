@@ -88,6 +88,7 @@ class HybridRanker:
         self._lock = threading.Lock()
         self._embed_lock = threading.Lock()
         self._rerank_lock = threading.Lock()
+        self._q_vec_cache: dict[str, np.ndarray] = {}
         self.load_ms = 0
 
     @property
@@ -324,33 +325,51 @@ class HybridRanker:
         bm25_order = sorted(range(n), key=lambda i: bm25[i], reverse=True)
         rank_lists = [bm25_order]
 
-        # 2. Dense embeddings (BAAI/bge-small-en-v1.5)
-        doc_vecs = self.embed_texts(texts) if self._embedder is not None else None
-        if doc_vecs is not None:
-            q_prompt = f"Represent this sentence for searching relevant passages: {eff_query}"
-            q_vec = self.embed_texts([q_prompt])
-            if q_vec is not None:
-                dense = (doc_vecs @ q_vec[0]).tolist()
-                dense_order = sorted(range(n), key=lambda i: dense[i], reverse=True)
-                rank_lists.append(dense_order)
+        # Batch query + role + docs in a single embedding forward pass (1 lock acquisition instead of 3!)
+        q_prompt = f"Represent this sentence for searching relevant passages: {eff_query}"
+        role_prompt = (
+            f"Represent this sentence for searching relevant passages: {role.strip()}"
+            if role and role.strip() else None
+        )
+        doc_vecs: Optional[np.ndarray] = None
+        role_vec_cached: Optional[np.ndarray] = None
+        if self._embedder is not None:
+            need_prompts: list[str] = []
+            if q_prompt not in self._q_vec_cache:
+                need_prompts.append(q_prompt)
+            if role_prompt and role_prompt not in self._q_vec_cache:
+                need_prompts.append(role_prompt)
+            all_vecs = self.embed_texts(need_prompts + texts)
+            if all_vecs is not None and len(all_vecs) == len(need_prompts) + n:
+                off = 0
+                for pr in need_prompts:
+                    if len(self._q_vec_cache) > 256:
+                        self._q_vec_cache.pop(next(iter(self._q_vec_cache)))
+                    self._q_vec_cache[pr] = all_vecs[off]
+                    off += 1
+                doc_vecs = all_vecs[off:]
+                qv = self._q_vec_cache.get(q_prompt)
+                if qv is not None:
+                    dense = (doc_vecs @ qv).tolist()
+                    rank_lists.append(sorted(range(n), key=lambda i: dense[i], reverse=True))
+                if role_prompt:
+                    role_vec_cached = self._q_vec_cache.get(role_prompt)
 
         # 3. Reciprocal Rank Fusion
         fused = _rrf_fuse(rank_lists, n, k=60)
         fused_order = sorted(range(n), key=lambda i: fused[i], reverse=True)
 
-        # 4. Cross-encoder rerank on top 30
+        # 4. Cross-encoder rerank on top 16 (faster single CPU batch!)
         ce_norm = [0.0] * n
-        top_k = fused_order[: min(30, n)]
+        top_k = fused_order[: min(16, n)]
         if self._reranker is not None and len(top_k) > 1:
             if role and role.strip():
-                # Strong coverage bonus below enforces full query topic ("mobile kitchen" > "mobile" SIM card),
-                # keeping CE focused on the reader's role so finance/engineering/security separate cleanly!
                 ce_query = f"{role.strip()}"
                 ce_weight = 1.15
             else:
                 ce_query = query
                 ce_weight = 0.40
-            ce_scores = self.rerank_pairs(ce_query, [texts[i] for i in top_k])
+            ce_scores = self.rerank_pairs(ce_query, [texts[i][:700] for i in top_k])
             if ce_scores:
                 arr = np.asarray(ce_scores, dtype=np.float32)
                 std = float(np.std(arr)) + 1e-6
@@ -358,8 +377,15 @@ class HybridRanker:
                 for idx, s in zip(top_k, ce_scores):
                     ce_norm[idx] = float(np.clip((s - mean) / std, -2.0, 2.5)) * ce_weight
 
-        # 5. Role-intent expansion boost (decoupled from generic query score!)
-        role_boosts, role_sims = self._compute_role_boosts(role, query, texts, doc_vecs)
+        # 5. Role-intent expansion boost (reuse cached role vector!)
+        if role_vec_cached is not None and doc_vecs is not None:
+            sim_r = doc_vecs @ role_vec_cached
+            mean = float(np.mean(sim_r))
+            std = float(np.std(sim_r)) + 1e-6
+            role_sims = [float(x) for x in sim_r]
+            role_boosts = [float(np.clip((float(x) - mean) / std, -1.5, 2.0)) * 0.35 for x in sim_r]
+        else:
+            role_boosts, role_sims = self._compute_role_boosts(role, query, texts, doc_vecs)
 
         # 6. Evidence quality, provenance, temporal validity
         ev_scores = []

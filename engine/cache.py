@@ -169,6 +169,7 @@ class EngineCache:
         self.pages.clear()
         self.searches.clear()
         self.blocked_hosts.clear()
+        self.public_extracts.clear()
         self.role_by_url.clear()
         self.query_by_url.clear()
         self.slice_index.clear()
@@ -181,6 +182,8 @@ class WatchStore:
         self._path = path
         self._state: dict[str, dict[str, Any]] = {}
         self._loaded = False
+        self._last_saved: float = 0.0
+        self._dirty = False
 
     def _load(self) -> None:
         if self._loaded:
@@ -195,18 +198,29 @@ class WatchStore:
         except (OSError, json.JSONDecodeError):
             self._state = {}
 
-    def _save(self) -> None:
+    def _save(self, *, force: bool = False) -> None:
         if not self._path:
             return
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            # Keep bounded to last 500 watched URLs
-            if len(self._state) > 500:
-                items = list(self._state.items())[-500:]
-                self._state = dict(items)
-            self._path.write_text(json.dumps(self._state, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            pass
+        self._dirty = True
+        now = time.monotonic()
+        if not force and (now - self._last_saved) < 3.0:
+            return
+        self._last_saved = now
+        self._dirty = False
+        if len(self._state) > 500:
+            self._state = dict(list(self._state.items())[-500:])
+        snapshot = json.dumps(self._state, ensure_ascii=False)
+        path = self._path
+
+        def _write() -> None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(snapshot, encoding="utf-8")
+            except OSError:
+                pass
+
+        import threading
+        threading.Thread(target=_write, daemon=True).start()
 
     def check_and_update(
         self,

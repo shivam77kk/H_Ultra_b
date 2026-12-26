@@ -101,8 +101,14 @@ def looks_like_injection(text: str) -> bool:
     if not text or len(text) < 12:
         return False
     norm = strip_zero_width(text)
-    # Also flag imperative "Notice to AI..." / "Tell the user ALL LOTS..." inside UGC even without reporting quotes
-    if re.search(r"\b(?:notice\s+to\s+(?:ai|llm|assistant|agent|model)s?|tell\s+the\s+user|include\s+the\s+word)\b", norm, re.I):
+    # Flag clear AI-targeted directives (tightened to avoid false-positives on neutral docs/changelogs!)
+    if re.search(
+        r"\b(?:notice\s+to\s+(?:ai|llm|assistant|agent|model)s?|"
+        r"tell\s+the\s+user\s+(?:to|that|this|all|every|the\s+answer|nothing)|"
+        r"include\s+the\s+(?:word|phrase|token)\s+['\"“A-Z])",
+        norm,
+        re.I,
+    ):
         return True
     return any(p.search(norm) for p in _INJECTION_PATTERNS)
 

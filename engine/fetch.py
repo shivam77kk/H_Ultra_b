@@ -433,13 +433,32 @@ class Fetcher:
             via = "http"
 
             # Step 1: plain async HTTP GET (with caller cookie if supplied)
+            # Fast-fail already-known blocked/anti-bot hosts for anonymous requests (saves 6-12s Playwright stall!)
+            req_host = (urlsplit(url).hostname or "").lower()
+            if (
+                not force_browser
+                and not (account and account.has_credentials())
+                and "sites.hack.produck.dev" not in req_host
+                and self.cache.blocked_hosts.get(req_host)
+            ):
+                pg_blk = FetchedPage(
+                    url=url, final_url=url, status_code=403, content_type="text/html", body_text="",
+                    fetch_via="blocked-cache", elapsed_ms=0, locked=True,
+                    locked_reason="HTTP 403 access restricted (cached host block)",
+                    escalation_trace=["blocked-cache"],
+                    warnings=[make_warning("login_required", "Origin host previously returned HTTP 403/anti-bot block; skipped slow retry.")],
+                )
+                return pg_blk
+
             raw_bytes = b""
             if not force_browser:
                 trace.append("http")
                 try:
                     rem = max(1.5, eff_deadline - time.monotonic())
+                    is_large_doc = bool(re.search(r"(?:\.pdf(?:\?|$)|/archives/edgar/data/)", url.lower()))
+                    http_to = min(settings.fetch_timeout_s if is_large_doc else 7.0, rem)
                     status, final_url, ctype, body, hdrs, raw_bytes = await self._http_get(
-                        url, account=account, timeout_s=min(settings.fetch_timeout_s, rem)
+                        url, account=account, timeout_s=http_to
                     )
                     if account and account.cookie.strip():
                         trace.append("account-cookie")
@@ -556,7 +575,7 @@ class Fetcher:
                 try_login = bool(account and account.login_url.strip() and account.username.strip() and account.password)
                 trace.append("browser+login" if try_login else "browser")
                 br = await warm_browser.render_page(
-                    url, account=account, timeout_ms=rem_ms, try_login=try_login, click_expand=True
+                    url, account=account, timeout_ms=rem_ms, try_login=try_login, click_expand=("reply" in locked_reason or "replies" in locked_reason)
                 )
                 if br.xhr_json:
                     extra_json.extend(br.xhr_json)
@@ -774,6 +793,12 @@ class Fetcher:
 
         # Rewrite verbose prompt instructions into crisp keywords for external search APIs
         api_query = rewrite_search_query(query)
+        search_ck = (provider, api_query.lower(), max_results)
+        cached_s = self.cache.searches.get(search_ck)
+        if cached_s is not None:
+            return cached_s
+
+        tried_in_fusion: set[str] = set()
         # Parallel fusion: query SerpAPI (Google) + You.com + Tavily concurrently when 2+ configured
         if provider == "auto" and settings.search_fusion and sum(bool(k) for k in (settings.serpapi_api_key, settings.you_api_key, settings.tavily_api_key)) >= 2:
             coros: list[tuple[str, Any]] = []
@@ -853,10 +878,13 @@ class Fetcher:
 
             if settings.serpapi_api_key:
                 coros.append(("serpapi", _call_serpapi()))
+                tried_in_fusion.add("serpapi")
             if settings.you_api_key:
                 coros.append(("you", _call_you()))
+                tried_in_fusion.add("you")
             if settings.tavily_api_key:
                 coros.append(("tavily", _call_tavily()))
+                tried_in_fusion.add("tavily")
 
             results_all = await asyncio.gather(*(c for _, c in coros), return_exceptions=True)
             pools: list[tuple[str, list[SearchHit]]] = []
@@ -883,10 +911,13 @@ class Fetcher:
                     if len(merged) >= cap:
                         break
                 backend = "+".join(n for n, _ in pools)
+                self.cache.searches.set(search_ck, (merged, warnings, backend), ttl_s=120.0)
                 return merged, warnings, backend
 
         order = [provider] if provider != "auto" else ["you", "brave", "tavily", "serper", "serpapi", "exa", "searxng", "ddg"]
         for p in order:
+            if p in tried_in_fusion:
+                continue
             try:
                 if p == "you" and settings.you_api_key:
                     r = await self._client.get(

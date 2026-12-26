@@ -151,9 +151,12 @@ class WarmBrowser:
                 page = await context.new_page()
                 page.set_default_timeout(eff_timeout)
 
-                # Block heavy non-essential binary assets while keeping CSS/JS/XHR intact
+                # Block heavy non-essential binary assets and trackers while keeping CSS/JS/XHR intact
                 async def _route(route):  # type: ignore[no-untyped-def]
-                    if route.request.resource_type in {"image", "media", "font"}:
+                    req_u = route.request.url.lower()
+                    if route.request.resource_type in {"image", "media", "font"} or any(
+                        t in req_u for t in ("google-analytics.com", "googletagmanager.com", "doubleclick.net", "hotjar.com", "segment.io", "mixpanel.com")
+                    ):
                         await route.abort()
                     else:
                         await route.continue_()
@@ -195,10 +198,8 @@ class WarmBrowser:
 
                 response = await page.goto(url, wait_until="domcontentloaded", timeout=eff_timeout)
                 status = response.status if response else 200
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=min(4000, eff_timeout))
-                except Exception:  # noqa: BLE001
-                    pass
+                # Fast DOM settle (450ms) replaces slow 4s networkidle stalls!
+                await page.wait_for_timeout(450)
 
                 # Optionally click "load more" / "show replies" buttons once to expose collapsed threads
                 if click_expand:

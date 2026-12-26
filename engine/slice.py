@@ -318,6 +318,7 @@ def _slice_tables(
         if doc_date:
             meta_line += f" | Date: {doc_date}"
         fn_line = f"\nFootnote: {footnotes}" if footnotes else ""
+        fn_short = f"\nFootnote: {footnotes[:140]}" if footnotes else ""
 
         def _fmt_md_table(rows_slice: list[list[str]]) -> str:
             h_line = "| " + " | ".join(headers) + " |"
@@ -370,6 +371,9 @@ def _slice_tables(
                             seen_pair.add(p)
                             keep_cols.append((headers[i], val))
                 if keep_cols:
+                    # Attach Footnote when row has a marker (*, †, ‡, §, [1]) OR footnote is a table-wide Note:/Source:
+                    is_table_note = bool(re.match(r"^\s*(?:note|source)\s*:", footnotes, re.I))
+                    row_has_fn = bool(fn_short and (is_table_note or re.search(r"[*†‡§¶]|\[\d+\]|\(\d+\)", " ".join(v for _, v in keep_cols))))
                     row_content = (
                         f"{meta_line}\n| "
                         + " | ".join(h for h, _ in keep_cols)
@@ -378,10 +382,10 @@ def _slice_tables(
                         + " |\n| "
                         + " | ".join(v for _, v in keep_cols)
                         + " |"
-                        + fn_line
+                        + (fn_short if row_has_fn else "")
                     )
                 else:
-                    row_content = meta_line + fn_line
+                    row_content = meta_line + fn_short
                 row_content = truncate_to_tokens(row_content, 320)
                 row_tok = estimate_tokens(row_content)
                 title = clip_chars(f"{prefix} Table row: {row_label} ({label_base})".strip(), 110)
@@ -404,8 +408,9 @@ def _slice_tables(
                 if emitted_rows >= 120:
                     break
 
-            # Also emit a compact grouped summary slice for tables <= 30 rows (helps multi-row balance sheet queries!)
-            if len(body_rows) <= 30:
+            # Emit Table summary ONLY for compact tables (<=12 rows) OR regulatory/transition tables (preserves H-FV-01!)
+            is_rule_tbl = bool(re.search(r"\b(?:suspend|amend|supersede|takes?\s+effect|effective|ordinance|statute|regulation)\b", full_md, re.I))
+            if len(body_rows) <= 12 or (len(body_rows) <= 30 and is_rule_tbl):
                 grouped_md = truncate_to_tokens(full_md, 340)
                 title = clip_chars(f"{prefix} Table summary: {label_base}".strip(), 110)
                 slices.append(
@@ -446,6 +451,8 @@ def _slice_structured_json(payload: Any, url: str, doc_date: Optional[str], base
             for idx, item in enumerate(node[:60]):
                 txt_parts = []
                 for k, v in item.items():
+                    if k.lower() in {"__typename", "igx", "experiments", "modules", "route", "analytics", "telemetry", "css"}:
+                        continue
                     if isinstance(v, (str, int, float, bool)) and str(v).strip():
                         txt_parts.append(f"{k}: {str(v).strip()}")
                     elif isinstance(v, dict):
@@ -477,7 +484,11 @@ def _slice_structured_json(payload: Any, url: str, doc_date: Optional[str], base
             return
         if isinstance(node, dict):
             # Pull direct scalar summary first if significant
-            scalars = [f"{k}: {v}" for k, v in node.items() if isinstance(v, (str, int, float, bool)) and str(v).strip()]
+            scalars = [
+                f"{k}: {v}" for k, v in node.items()
+                if k.lower() not in {"__typename", "igx", "experiments", "modules", "route", "analytics", "telemetry", "css"}
+                and isinstance(v, (str, int, float, bool)) and str(v).strip()
+            ]
             if len(scalars) >= 2:
                 body = truncate_to_tokens(" | ".join(scalars), 240)
                 title = clip_chars(f"Data: {path_label}", 110)

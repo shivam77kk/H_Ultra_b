@@ -60,6 +60,13 @@ logger = logging.getLogger("agent-search")
 
 cache = EngineCache(max_entries=settings.cache_max_entries, ttl_s=settings.cache_ttl_s)
 recorder = FlightRecorder()
+_bg_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _fire_and_forget(coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 fetcher = Fetcher(cache=cache, recorder=recorder)
 
 UI_DIR = PROJECT_ROOT / "ui"
@@ -328,11 +335,9 @@ async def _build_page_analysis(
         timeline, gov = resolve_timeline(analysis.rule_events, qt.as_of)
         if gov is not None:
             tl_lines = [f"Governing on {qt.as_of} ({gov.status_on_target}): {gov.text}"]
-            for ev in timeline[:6]:
-                if ev is gov:
-                    continue
+            for ev in [e for e in timeline if e is not gov][:2]:
                 span = f"{ev.start_date or '?'}..{ev.end_date or 'open'}"
-                tl_lines.append(f"- [{ev.status_on_target.upper()}] ({span}) {ev.extracted_value or ev.kind}: {ev.text[:120]}")
+                tl_lines.append(f"- [{ev.status_on_target.upper()}] ({span}) {ev.extracted_value or ev.kind}: {ev.text[:80]}")
             tl_text = "\n".join(tl_lines)
             tl_sid = _make_slice_id(analysis.final_url, "section", f"ruling-{qt.as_of}", gov.text, 0)
             if not any(s.slice_id == tl_sid for s in analysis.slices):
@@ -430,10 +435,7 @@ async def _run_find_pipeline(
                 if isinstance(res, tuple):
                     _add_hits(res[0])
     else:
-        found, w, backend_used = await fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at)
-        warnings.extend(w)
-        _add_hits(found)
-        # Role-intent discovery (B9): map broad reader function to doc facets & strip "review" noise!
+        # Run main + role open-web searches CONCURRENTLY (saves 2-5s on every B9 /find!)
         if req.role and req.role.strip() and time.monotonic() < deadline_at - 5.0:
             r_low = req.role.strip().lower()
             base_q_clean = re.sub(r"\b(?:cross-functional\s+)?(?:launch|production)\s+review\b", "", req.query, flags=re.I).strip() or req.query
@@ -445,10 +447,16 @@ async def _run_find_pipeline(
                 role_search_q = f"{base_q_clean} limits quotas documentation"
             else:
                 role_search_q = f"{req.query} {req.role.strip()}"
-            role_res = await fetcher.search_open_web(
-                role_search_q, max_results=6, deadline_at=deadline_at
+            main_res, role_res = await asyncio.gather(
+                fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at),
+                fetcher.search_open_web(role_search_q, max_results=6, deadline_at=deadline_at),
+                return_exceptions=True,
             )
-            role_hits = role_res[0]
+            if isinstance(main_res, tuple):
+                found, w, backend_used = main_res
+                warnings.extend(w)
+                _add_hits(found)
+            role_hits = role_res[0] if isinstance(role_res, tuple) else []
             if role_hits:
                 merged: list[SearchHit] = []
                 seen_m: set[str] = set()
@@ -462,6 +470,10 @@ async def _run_find_pipeline(
                 hits = merged
                 seen_urls.clear()
                 seen_urls.update(seen_m)
+        else:
+            found, w, backend_used = await fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at)
+            warnings.extend(w)
+            _add_hits(found)
         if multi and len(sub_qs) > 1 and time.monotonic() < deadline_at - 4.5:
             tasks = [
                 fetcher.search_open_web(sq.query, max_results=5, deadline_at=deadline_at)
@@ -665,14 +677,16 @@ async def find_endpoint(req: FindRequest):
         resp, meta = FindResponse(results=partial_hits[: settings.default_find_results]), {"partial": True, "timeout": True}
     payload = enforce_byte_cap_find(resp, settings.find_byte_cap)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    await recorder.record_event(
-        endpoint="/find",
-        request_data=req.model_dump(),
-        response_data=payload,
-        account_key=cache.accounts.key_for(req.account),
-        elapsed_ms=elapsed_ms,
-        status_code=200,
-        meta=meta,
+    _fire_and_forget(
+        recorder.record_event(
+            endpoint="/find",
+            request_data=req.model_dump(),
+            response_data=payload,
+            account_key=cache.accounts.key_for(req.account),
+            elapsed_ms=elapsed_ms,
+            status_code=200,
+            meta=meta,
+        )
     )
     return JSONResponse(content=payload)
 
@@ -731,8 +745,10 @@ async def inspect_endpoint(req: InspectRequest):
         temporal=qt,
         max_items=settings.max_outline_slices,
     )
-    # Pin synthetic claim-decision / temporal-ruling slices (raw_order < 0) first
-    pinned = [i for i, s in enumerate(analysis.slices) if s.raw_order < 0]
+    # Non-mutating outline assembly + suppress child slice_ids already merged into index-0 synthetic slice!
+    merged_child_ids: set[str] = set()
+    eff_slices = list(analysis.slices)
+    pinned = [i for i, s in enumerate(eff_slices) if s.raw_order < 0]
     ordered_idx = pinned + [i for i in top_idx if i not in pinned]
 
     # Single-open completeness boosters (general rules — helps agents that only open outline[0]!):
@@ -771,6 +787,8 @@ async def inspect_endpoint(req: InspectRequest):
                         date=first_sl.date,
                         raw_order=-3,
                     )
+                    merged_child_ids.add(first_sl.slice_id)
+                    merged_child_ids.add(t_sl.slice_id)
                     analysis.slices.insert(0, merged_sl)
                     cache.store_slice(req.url, acct_key, merged_sl)
                     if page and page.final_url != req.url:
@@ -835,6 +853,8 @@ async def inspect_endpoint(req: InspectRequest):
                         date=matched_rows[0][1].date,
                         raw_order=-4,
                     )
+                    for _, ms_sl in matched_rows:
+                        merged_child_ids.add(ms_sl.slice_id)
                     analysis.slices.insert(0, comb_sl)
                     cache.store_slice(req.url, acct_key, comb_sl)
                     if page and page.final_url != req.url:
@@ -856,11 +876,17 @@ async def inspect_endpoint(req: InspectRequest):
                 date=s0.date,
                 raw_order=-4,
             )
+            merged_child_ids.add(s0.slice_id)
+            merged_child_ids.add(s1.slice_id)
             analysis.slices.insert(0, comb_sl)
             cache.store_slice(req.url, acct_key, comb_sl)
             if page and page.final_url != req.url:
                 cache.store_slice(page.final_url, acct_key, comb_sl)
             ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
+    # Drop child slice_ids already embedded inside the index-0 synthetic slice (saves 60-220 tok!)
+    if merged_child_ids:
+        ordered_idx = [i for i in ordered_idx if analysis.slices[i].slice_id not in merged_child_ids]
 
     # Trim outline to 4 items on confident single table-row lookups (slashes /inspect token burn!)
     cap_out = settings.max_outline_slices
@@ -912,9 +938,13 @@ async def open_endpoint(req: OpenRequest):
         # Cold /open or cache evicted: re-fetch & re-slice deterministically under same account!
         role = cache.recall_role(req.url, acct_key)
         query = cache.recall_query(req.url, acct_key) or ""
-        analysis, warnings, err_resp, _ = await _build_page_analysis(
-            req.url, query, account=req.account, role=role, deadline_at=deadline_at
-        )
+        try:
+            analysis, warnings, err_resp, _ = await asyncio.wait_for(
+                _build_page_analysis(req.url, query, account=req.account, role=role, deadline_at=deadline_at),
+                timeout=16.0,
+            )
+        except asyncio.TimeoutError:
+            return make_error("internal", "Timed out opening slice within 20s budget.", 504)
         if err_resp is not None or analysis is None:
             return err_resp
         for s in analysis.slices:
@@ -950,13 +980,15 @@ async def open_endpoint(req: OpenRequest):
     )
     payload = enforce_byte_cap_open(resp, settings.open_byte_cap)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    await recorder.record_event(
-        endpoint="/open",
-        request_data=req.model_dump(),
-        response_data=payload,
-        account_key=acct_key,
-        elapsed_ms=elapsed_ms,
-        status_code=200,
+    _fire_and_forget(
+        recorder.record_event(
+            endpoint="/open",
+            request_data=req.model_dump(),
+            response_data=payload,
+            account_key=acct_key,
+            elapsed_ms=elapsed_ms,
+            status_code=200,
+        )
     )
     return JSONResponse(content=payload)
 
