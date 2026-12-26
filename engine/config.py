@@ -75,6 +75,15 @@ class Settings:
     you_api_key: str = field(default_factory=lambda: os.getenv("YOU_API_KEY", "").strip())
     brave_api_key: str = field(default_factory=lambda: os.getenv("BRAVE_API_KEY", "").strip())
     tavily_api_key: str = field(default_factory=lambda: os.getenv("TAVILY_API_KEY", "").strip())
+    tavily_api_keys: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            dict.fromkeys(
+                k.strip()
+                for k in (os.getenv("TAVILY_API_KEYS", "") + "," + os.getenv("TAVILY_API_KEY", "")).split(",")
+                if k.strip()
+            )
+        )
+    )
     serper_api_key: str = field(default_factory=lambda: os.getenv("SERPER_API_KEY", "").strip())
     serpapi_api_key: str = field(default_factory=lambda: os.getenv("SERPAPI_API_KEY", "").strip())
     exa_api_key: str = field(default_factory=lambda: os.getenv("EXA_API_KEY", "").strip())
@@ -94,6 +103,15 @@ class Settings:
     enable_llm: bool = field(default_factory=lambda: _env_bool("ENABLE_LLM", False))
     llm_api_url: str = field(default_factory=lambda: os.getenv("LLM_API_URL", "").strip())
     llm_api_key: str = field(default_factory=lambda: os.getenv("LLM_API_KEY", "").strip())
+    llm_api_keys: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            dict.fromkeys(
+                k.strip()
+                for k in (os.getenv("LLM_API_KEYS", "") + "," + os.getenv("LLM_API_KEY", "")).split(",")
+                if k.strip()
+            )
+        )
+    )
     llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL", "").strip())
     llm_timeout_s: float = field(default_factory=lambda: min(4.0, _env_float("LLM_TIMEOUT_S", 4.0)))
 

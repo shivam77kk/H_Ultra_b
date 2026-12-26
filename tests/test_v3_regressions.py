@@ -356,6 +356,7 @@ async def test_v6_llm_cache_429_cooldown_dates_safety_and_junk_domains(site_fact
     monkeypatch.setattr(settings, "enable_llm", True)
     monkeypatch.setattr(settings, "llm_api_url", f"{site.base_url}/chat/completions")
     monkeypatch.setattr(settings, "llm_api_key", "test-key")
+    monkeypatch.setattr(settings, "llm_api_keys", ("test-key",))
     monkeypatch.setattr(settings, "llm_model", "gemini-2.5-flash-lite")
 
     out1 = await optional_llm_json("Split query", "Who founded X and when?")

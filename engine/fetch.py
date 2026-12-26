@@ -24,6 +24,15 @@ from engine.record import FlightRecorder
 
 logger = logging.getLogger(__name__)
 _provider_cooldown_until: dict[str, float] = {}
+_tavily_key_cooldown_until: dict[str, float] = {}
+
+
+def _active_tavily_keys() -> list[str]:
+    configured = list(settings.tavily_api_keys) if settings.tavily_api_keys else []
+    if settings.tavily_api_key and settings.tavily_api_key not in configured:
+        configured.insert(0, settings.tavily_api_key)
+    now = time.monotonic()
+    return [k for k in configured if now >= _tavily_key_cooldown_until.get(k, 0.0)]
 
 _LOGIN_TEXT_RE = re.compile(
     r"\b(?:sign\s+in\s+to\s+(?:view|read|continue|see)|log\s+in\s+to\s+(?:view|read|continue|see)|"
@@ -740,37 +749,41 @@ class Fetcher:
 
     async def extract_public_url(self, url: str, deadline_at: float) -> Optional[str]:
         """Sanctioned Tavily /extract fallback for anonymous public 400/403 URLs (never auth/benchmark sites)."""
-        if not settings.tavily_api_key or "sites.hack.produck.dev" in url.lower():
+        if "sites.hack.produck.dev" in url.lower():
             return None
-        if time.monotonic() < _provider_cooldown_until.get("tavily", 0.0):
+        t_keys = _active_tavily_keys()
+        if not t_keys:
             return None
         cached = self.cache.public_extracts.get(canonicalize_url(url))
         if cached:
             return cached
-        rem = max(2.0, min(6.5, deadline_at - time.monotonic() - 1.5))
-        if rem <= 1.5:
-            return None
-        try:
-            r = await self._client.post(
-                "https://api.tavily.com/extract",
-                json={"api_key": settings.tavily_api_key, "urls": [url]},
-                timeout=rem,
-            )
-            if r.status_code in {402, 429, 432}:
-                _provider_cooldown_until["tavily"] = time.monotonic() + 600.0
-                logger.warning("Tavily /extract HTTP %s; cooling down 600s", r.status_code)
+        for idx, t_key in enumerate(t_keys):
+            rem = max(0.0, min(6.5, deadline_at - time.monotonic() - 1.5))
+            if rem <= 1.5:
                 return None
-            if r.status_code != 200:
+            try:
+                r = await self._client.post(
+                    "https://api.tavily.com/extract",
+                    json={"api_key": t_key, "urls": [url]},
+                    timeout=rem,
+                )
+                if r.status_code in {402, 429, 432}:
+                    _tavily_key_cooldown_until[t_key] = time.monotonic() + 600.0
+                    logger.warning("Tavily /extract key[%d] HTTP %s; rotating", idx, r.status_code)
+                    continue
+                if r.status_code != 200:
+                    return None
+                data = r.json()
+                for item in data.get("results") or []:
+                    rc = item.get("raw_content") or ""
+                    if isinstance(rc, str) and len(rc.strip()) >= 80:
+                        rc = rc[:120_000]
+                        self.cache.public_extracts.set(canonicalize_url(url), rc)
+                        return rc
                 return None
-            data = r.json()
-            for item in data.get("results") or []:
-                rc = item.get("raw_content") or ""
-                if isinstance(rc, str) and len(rc.strip()) >= 80:
-                    rc = rc[:120_000]
-                    self.cache.public_extracts.set(canonicalize_url(url), rc)
-                    return rc
-        except Exception:  # noqa: BLE001
-            return None
+            except Exception:  # noqa: BLE001
+                if idx + 1 >= len(t_keys):
+                    return None
         return None
 
     async def search_open_web(
@@ -883,36 +896,54 @@ class Fetcher:
                 ]
 
             async def _call_tavily() -> list[SearchHit]:
-                r = await self._client.post(
-                    "https://api.tavily.com/search",
-                    json={
-                        "api_key": settings.tavily_api_key,
-                        "query": api_query,
-                        "max_results": max_results,
-                        "include_raw_content": True,
-                    },
-                    timeout=min(5.5, rem),
-                )
-                r.raise_for_status()
-                data = r.json()
-                hits_out: list[SearchHit] = []
-                for h in (data.get("results") or [])[:max_results]:
-                    u = h.get("url")
-                    if not u:
-                        continue
-                    rc = h.get("raw_content") or ""
-                    if isinstance(rc, str) and len(rc.strip()) >= 80 and "sites.hack.produck.dev" not in u.lower():
-                        self.cache.public_extracts.set(canonicalize_url(u), rc[:30_000])
-                    hits_out.append(
-                        SearchHit(
-                            url=u,
-                            title=h.get("title") or u,
-                            snippet=h.get("content", ""),
-                            date=h.get("published_date", "")[:10] if h.get("published_date") else None,
-                            source="tavily",
+                t_keys = _active_tavily_keys()
+                if not t_keys:
+                    return []
+                last_err: Optional[Exception] = None
+                for idx, t_key in enumerate(t_keys):
+                    try:
+                        r = await self._client.post(
+                            "https://api.tavily.com/search",
+                            json={
+                                "api_key": t_key,
+                                "query": api_query,
+                                "max_results": max_results,
+                                "include_raw_content": True,
+                            },
+                            timeout=min(5.5, rem),
                         )
-                    )
-                return hits_out
+                        if r.status_code in {402, 429, 432}:
+                            _tavily_key_cooldown_until[t_key] = time.monotonic() + 600.0
+                            logger.warning("Search backend 'tavily' key[%d] HTTP %s; rotating", idx, r.status_code)
+                            last_err = httpx.HTTPStatusError("rate limited", request=r.request, response=r)
+                            continue
+                        r.raise_for_status()
+                        data = r.json()
+                        hits_out: list[SearchHit] = []
+                        for h in (data.get("results") or [])[:max_results]:
+                            u = h.get("url")
+                            if not u:
+                                continue
+                            rc = h.get("raw_content") or ""
+                            if isinstance(rc, str) and len(rc.strip()) >= 80 and "sites.hack.produck.dev" not in u.lower():
+                                self.cache.public_extracts.set(canonicalize_url(u), rc[:30_000])
+                            hits_out.append(
+                                SearchHit(
+                                    url=u,
+                                    title=h.get("title") or u,
+                                    snippet=h.get("content", ""),
+                                    date=h.get("published_date", "")[:10] if h.get("published_date") else None,
+                                    source="tavily",
+                                )
+                            )
+                        return hits_out
+                    except Exception as exc:  # noqa: BLE001
+                        last_err = exc
+                        if idx + 1 >= len(t_keys):
+                            raise
+                if last_err is not None:
+                    raise last_err
+                return []
 
             if settings.serper_api_key and time.monotonic() >= _provider_cooldown_until.get("serper", 0.0):
                 coros.append(("serper", _call_serper()))
@@ -923,7 +954,7 @@ class Fetcher:
             if settings.you_api_key and time.monotonic() >= _provider_cooldown_until.get("you", 0.0):
                 coros.append(("you", _call_you()))
                 tried_in_fusion.add("you")
-            if settings.tavily_api_key and time.monotonic() >= _provider_cooldown_until.get("tavily", 0.0):
+            if _active_tavily_keys():
                 coros.append(("tavily", _call_tavily()))
                 tried_in_fusion.add("tavily")
 
