@@ -628,6 +628,27 @@ def test_v11_benign_warnings_10q_unaudited_court_isolation_role_phrase_and_navbo
     assert _fast_large_html_slices(nav_html, "https://en.wikipedia.org/wiki/1992_Summer_Olympics", None, "") == []
 
 
+def test_v12_standings_over_final_and_heuristic_freshness_10pct() -> None:
+    """Regression V12: final_standings strongly beats _final match page; 10 percent slice boosted."""
+    r = HybridRanker()
+    docs = [
+        {"url": "https://en.wikipedia.org/wiki/2018_FIFA_World_Cup_final", "title": "2018 World Cup final", "text": "2018 FIFA World Cup final Croatia"},
+        {"url": "https://stats.example/world-cup/final-standings", "title": "2018 FIFA World Cup final standings", "text": "2018 FIFA World Cup final standings all rounds Croatia GF"},
+    ]
+    assert "final-standings" in docs[r.rank_documents("2018 FIFA World Cup final standings all rounds Croatia GF", docs)[0].index]["url"]
+
+    html = """<html><body>
+      <h2>4.2.2. Calculating Heuristic Freshness</h2>
+      <p>If the response has a Last-Modified header field caches may calculate heuristic freshness.</p>
+      <h2>4.2.2. Calculating Heuristic Freshness</h2>
+      <p>A typical setting of this fraction might be 10 percent of the time since Last-Modified.</p>
+    </body></html>"""
+    pa = analyze_page(html, "https://www.rfc-editor.org/rfc/rfc9111.html")
+    top = r.rank_slices("RFC 9111 calculating heuristic freshness fraction since Last-Modified", pa.slices, max_items=2)
+    assert "10 percent" in pa.slices[top[0]].content
+
+
+
 
 
 

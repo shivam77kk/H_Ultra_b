@@ -627,8 +627,10 @@ async def inspect_endpoint(req: InspectRequest):
     if err_resp is not None or analysis is None:
         return err_resp
 
-    if page is not None and page.locked:
-        # Honest locked reply: never surface "0 replies shown" / "Sign in to continue" as readable content slices!
+    if page is not None and (page.locked or page.status_code in {400, 404, 410} or re.search(r"^(?:400\s+bad\s+request|the\s+web\s+server\s+could\s+not\s+process\s+your\s+request)", analysis.plain_text.strip(), re.I)):
+        # Honest unreadable/error reply: never surface "400 Bad Request" / "Sign in" as readable content slices!
+        if not page.locked and not any(w.code == "not_found" for w in warnings):
+            warnings.append(make_warning("not_found", f"Origin returned error/unreadable response (HTTP {page.status_code}); content unavailable."))
         resp = InspectResponse(outline=[], warnings=warnings)
         payload = enforce_byte_cap_inspect(resp, settings.inspect_byte_cap)
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -723,7 +725,7 @@ async def inspect_endpoint(req: InspectRequest):
             sr = analysis.slices[idx_r]
             if sr.kind != "table" or sr.tokens > 95 or "table summary:" in sr.title.lower():
                 continue
-            m_ent = re.search(r"Table row:\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z][A-Za-z0-9,\s\-]{2,34}?)(?:\s*[‡*†(]|$)", sr.title)
+            m_ent = re.search(r"(?:Table row|Record):\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z][A-Za-z0-9,\s\-]{2,34}?)(?:\s*[‡*†(]|$)", sr.title)
             if not m_ent:
                 continue
             ent = m_ent.group(1).strip()
@@ -736,7 +738,7 @@ async def inspect_endpoint(req: InspectRequest):
             if (len(ent_l) >= 4 and ent_l in q_low_m) or (len(ent_toks) == 1 and hit_toks == 1) or hit_toks >= 2:
                 seen_ents.add(ent_l)
                 matched_rows.append((ent, sr))
-            if len(matched_rows) >= 3:
+            if len(matched_rows) >= 4:
                 break
         if len(matched_rows) >= 2:
             comb_lbl = " & ".join(e[:18] for e, _ in matched_rows)

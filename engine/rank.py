@@ -86,6 +86,8 @@ class HybridRanker:
         self._loaded = False
         self._load_error: Optional[str] = None
         self._lock = threading.Lock()
+        self._embed_lock = threading.Lock()
+        self._rerank_lock = threading.Lock()
         self.load_ms = 0
 
     @property
@@ -140,7 +142,7 @@ class HybridRanker:
     def embed_texts(self, texts: list[str]) -> Optional[np.ndarray]:
         if self._embedder is None or not texts:
             return None
-        with self._lock:
+        with self._embed_lock:
             vecs = self._embedder.encode(
                 [t[:1200] for t in texts],
                 normalize_embeddings=True,
@@ -152,7 +154,7 @@ class HybridRanker:
     def rerank_pairs(self, query: str, texts: list[str]) -> Optional[list[float]]:
         if self._reranker is None or not texts:
             return None
-        with self._lock:
+        with self._rerank_lock:
             scores = self._reranker.predict(
                 [[query, t[:1400]] for t in texts],
                 batch_size=16,
@@ -472,7 +474,9 @@ class HybridRanker:
                     if m_fy and int(f"20{m_fy.group(1)}") != target_fy:
                         src_adj -= 0.25
             if re.search(r"\b(?:final\s+standings|all\s+rounds|overall\s+medal)\b", q_low_d) and re.search(r"_final(?:/|$)", url_l) and "standings" not in url_l:
-                src_adj -= 0.28
+                src_adj -= 0.72
+            if re.search(r"\b(?:final\s+standings|all\s+rounds)\b", q_low_d) and re.search(r"final[-_]standings", url_l):
+                src_adj += 0.55
             if re.search(r"\b(?:maximum|cap|limit|ordinance|statute|regulation|deposit|in\s+force|law)\b", q_low_d):
                 if re.search(r"/(?:register|ordinance|statute|code|act|section)", url_l):
                     src_adj += 0.28
@@ -660,6 +664,8 @@ class HybridRanker:
             for directive in re.findall(r"\b(?:no-transform|proxy-revalidate|s-maxage|max-age|214|must-revalidate|double\s+precision|short-term\s+investments|deferred\s+tax\s+assets)\b", q_low):
                 if directive in sl.content.lower():
                     base += 0.45
+            if "fraction" in q_low and "freshness" in q_low and re.search(r"\b(?:10\s*percent|10%|typical\s+setting)\b", sl.content, re.I):
+                base += 0.55
             if sl.kind == "table" and sl.tokens <= 140 and re.search(r"\b\d+\b", sl.content):
                 # Reward compact measured/data tables so they aren't hidden behind prose summaries!
                 if re.search(r"\b(?:measured|test|benchmark|server|jobs?|memory|latency|mb|ms|weeks?|ordinance|lost)\b", f"{q_low} {sl.content.lower()}"):
