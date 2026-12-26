@@ -779,8 +779,10 @@ class HybridRanker:
                     src_adj -= 1.20
                 if re.search(r"/(?:news|changes)\.html$", url_l):
                     src_adj -= 0.90
-                if re.search(r"^https?://ftp\.|github\.com/.*/wiki/|antonz\.org|version-guide|medium\.com/|\.readthedocs\.io/", url_l):
-                    src_adj -= 3.20 if ".readthedocs.io/" in url_l else 1.20
+                if re.search(r"^https?://ftp\.|github\.com/.*/wiki/|antonz\.org|version-guide|medium\.com/|\.readthedocs\.io/|/forum/|vldb\.org/pvldb/", url_l):
+                    src_adj -= 4.20 if ("/forum/" in url_l or "vldb.org" in url_l) else (3.20 if ".readthedocs.io/" in url_l else 1.20)
+                if "docs.python.org" in url_l and "python" not in q_low_d:
+                    src_adj -= 3.50
                 if "official" in q_low_d and not re.search(r"(?:\.(?:org|dev|gov|edu)/|docs\.|endoflife)", url_l):
                     src_adj -= 0.70
                 if "official" in q_low_d and "en.wikipedia.org" in url_l and not "lts" in q_low_d:
@@ -913,6 +915,8 @@ class HybridRanker:
                         src_adj += 2.20
                     elif re.search(r"\b(?:husband\s+of|son-in-law|\bhe\s+was\b|\bhis\s+wife\b)\b", d_txt_g):
                         src_adj -= 3.20
+            if d.get("exact_bio_match") is True:
+                src_adj += 12.00
             # Demote ticket resellers and medical/paywall stub pages
             if re.search(r"(?:-tickets\.com|getyourguide\.com|viator\.com|klook\.com|tiqets\.com)", url_l):
                 src_adj -= 1.40

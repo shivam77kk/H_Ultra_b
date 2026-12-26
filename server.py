@@ -953,6 +953,14 @@ async def _run_find_pipeline(
                     and (int(m_gv.group(1)), int(m_gv.group(2))) > max_valid
                 )
             ]
+            if qt.wants_prior_edition and sorted_lts:
+                # Never let the newest LTS/series URL outrank the prior edition on "previous to latest" queries!
+                max_maj_p, max_min_p = sorted_lts[0]
+                max_ver_p = f"{max_maj_p}.{max_min_p}"
+                docs[:] = [
+                    d_f for d_f in docs
+                    if not re.search(rf"/releases/{re.escape(max_ver_p)}(?:/|$)", str(d_f.get("url", "")).lower())
+                ]
             # Replace duplicated Go block safely (no duplicate insertion)
             already_pick = any(
                 re.search(rf"(?:/releases/{re.escape(pick_ver)}(?:/|$)|^https?://go\.dev/(?:blog|doc)/go{re.escape(pick_ver)}(?:/|$))", d_l.get("url", ""), re.I)
@@ -1007,6 +1015,63 @@ async def _run_find_pipeline(
                         if cu_p not in seen_urls:
                             seen_urls.add(cu_p)
                             docs.insert(0, _hit_to_doc(ph))
+
+    # General SQLite 3.x minor-series resolver via official sqlite.org/chronology.html when as_of is given
+    if (
+        (qt.wants_latest or qt.wants_prior_edition)
+        and not req.source
+        and re.search(r"\bsqlite\b", req.query, re.I)
+        and re.search(r"\b(?:minor\s+series|release\s+logs?|x\.y\.0|initial\s+releases?)\b", req.query, re.I)
+        and time.monotonic() < deadline_at - 2.0
+    ):
+        try:
+            pg_sq = await fetcher.fetch("https://www.sqlite.org/chronology.html", account=None, deadline_at=min(deadline_at - 1.5, time.monotonic() + 3.0))
+            if not pg_sq.error and pg_sq.status_code == 200 and pg_sq.body_text:
+                sq_rows = re.findall(r"(20\d{2}-\d{2}-\d{2})</a></td>\s*<td[^>]*><a href=\"(releaselog/(3_\d+_0)\.html)\">(3\.\d+\.0)</a>", pg_sq.body_text, re.I | re.S)
+                valid_sq = [(dt, rel, ver) for dt, rel, _, ver in sq_rows if not qt.as_of or dt <= qt.as_of]
+                valid_sq.sort(key=lambda x: x[0], reverse=True)
+                if len(valid_sq) >= 2:
+                    pick_sq = valid_sq[1] if qt.wants_prior_edition else valid_sq[0]
+                    sq_u = f"https://www.sqlite.org/{pick_sq[1]}"
+                    cu_sq = canonicalize_url(sq_u)
+                    if cu_sq not in seen_urls:
+                        seen_urls.add(cu_sq)
+                        docs.insert(0, _hit_to_doc(SearchHit(url=sq_u, title=f"SQLite Release {pick_sq[2]} On {pick_sq[0]}", snippet=f"SQLite version {pick_sq[2]} released {pick_sq[0]} official release log", date=pick_sq[0], source="sqlite_chronology")))
+                    if qt.wants_prior_edition:
+                        max_rel = valid_sq[0][1].lower()
+                        docs[:] = [d_s for d_s in docs if max_rel not in str(d_s.get("url", "")).lower()]
+        except Exception:  # noqa: BLE001
+            pass
+
+    # General multi-hop proper-name bio grounding: if query decomposition names "<First [M.] Last> birth/born",
+    # verify https://en.wikipedia.org/wiki/<First_Last> so namesake bio queries never land on the wrong scientist!
+    if multi and sub_qs and not req.source and time.monotonic() < deadline_at - 1.8:
+        for sq in sub_qs:
+            for sq_txt in (sq.label or "", sq.query or ""):
+                m_bn = re.search(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]{3,})\s+(?:birth|born|biography|life)\b|\b(?:birth\s+year\s+of|when\s+was)\s+([A-Z][a-z]{2,}(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]{3,})\b", sq_txt.strip())
+                if not m_bn:
+                    continue
+                cand_nm = (m_bn.group(1) or m_bn.group(2) or "").strip()
+                if not cand_nm or any(w in cand_nm.lower().split() for w in ("observatory", "university", "tower", "bridge", "pyramid", "river", "statue", "museum", "space", "telescope", "harvard", "national")):
+                    continue
+                slug_bn = cand_nm.replace(" ", "_")
+                wiki_bn = f"https://en.wikipedia.org/wiki/{slug_bn}"
+                if canonicalize_url(wiki_bn) in seen_urls:
+                    for d_ex in docs:
+                        if canonicalize_url(str(d_ex.get("url", ""))) == canonicalize_url(wiki_bn):
+                            d_ex["exact_bio_match"] = True
+                    break
+                try:
+                    pg_bn = await fetcher.fetch(wiki_bn, account=None, deadline_at=min(deadline_at - 1.2, time.monotonic() + 2.5))
+                    if not pg_bn.error and pg_bn.status_code == 200 and pg_bn.body_text and len(pg_bn.body_text) > 5000:
+                        cu_bn = canonicalize_url(wiki_bn)
+                        seen_urls.add(cu_bn)
+                        d_bn = _hit_to_doc(SearchHit(url=wiki_bn, title=f"{cand_nm} - Wikipedia", snippet=f"{cand_nm} biography born", source="multihop_bio"))
+                        d_bn["exact_bio_match"] = True
+                        docs.insert(0, d_bn)
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
 
     # General per-version official announcement/release-log link extraction from release-index pages
     # (e.g. go.dev/doc/devel/release -> /doc/go1.24, ruby-lang.org/en/downloads/releases/ -> /en/news/.../ruby-3-4-0-released/,
@@ -1522,14 +1587,14 @@ async def _run_find_pipeline(
                 and not re.search(r"e\.pdf$", str(d_alt.get("url", "")).lower())
                 and re.search(r"(?:uscourts\.gov|govinfo\.gov|courtlistener\.com|caselaw\.findlaw\.com|law\.justia\.com|app\.midpage\.ai)", str(d_alt.get("url", "")).lower())
             ][:1]
-            if not alt_legal and time.monotonic() < deadline_at - 1.5:
+            if not alt_legal and time.monotonic() < deadline_at - 1.0:
                 alt_hits, _, _ = await fetcher.search_open_web(
-                    f'"{m_pv.group(1)} v. {m_pv.group(2)}" site:courtlistener.com OR site:caselaw.findlaw.com OR site:law.justia.com',
-                    max_results=3,
-                    deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5),
+                    f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion',
+                    max_results=4,
+                    deadline_at=min(deadline_at - 0.6, time.monotonic() + 2.5),
                 )
                 for ah in alt_hits:
-                    if canonicalize_url(ah.url) not in v_urls and pa_l in f"{ah.url} {ah.title} {ah.snippet}".lower():
+                    if canonicalize_url(ah.url) not in v_urls and pa_l in f"{ah.url} {ah.title} {ah.snippet}".lower() and not re.search(r"e\.pdf$", ah.url.lower()):
                         alt_legal.append(_hit_to_doc(ah))
                         break
             docs[:] = verified_pdf_hits + alt_legal
