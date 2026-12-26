@@ -816,9 +816,30 @@ class Fetcher:
             return cached_s
 
         tried_in_fusion: set[str] = set()
-        # Parallel fusion: query SerpAPI (Google) + You.com + Tavily concurrently when 2+ configured
-        if provider == "auto" and settings.search_fusion and sum(bool(k) for k in (settings.serpapi_api_key, settings.you_api_key, settings.tavily_api_key)) >= 2:
+        # Parallel fusion: query Serper (Google) + SerpAPI + You.com + Tavily concurrently when 2+ configured
+        if provider == "auto" and settings.search_fusion and sum(bool(k) for k in (settings.serper_api_key, settings.serpapi_api_key, settings.you_api_key, settings.tavily_api_key)) >= 2:
             coros: list[tuple[str, Any]] = []
+
+            async def _call_serper() -> list[SearchHit]:
+                r = await self._client.post(
+                    "https://google.serper.dev/search",
+                    json={"q": api_query, "num": max_results},
+                    headers={"X-API-KEY": settings.serper_api_key, "Content-Type": "application/json"},
+                    timeout=min(5.5, rem),
+                )
+                r.raise_for_status()
+                data = r.json()
+                return [
+                    SearchHit(
+                        url=h["link"],
+                        title=h.get("title") or h["link"],
+                        snippet=h.get("snippet", ""),
+                        date=h.get("date", "")[:10] if isinstance(h.get("date"), str) and re.match(r"^\d{4}-\d{2}-\d{2}", h["date"]) else None,
+                        source="serper",
+                    )
+                    for h in (data.get("organic") or [])[:max_results]
+                    if h.get("link")
+                ]
 
             async def _call_serpapi() -> list[SearchHit]:
                 r = await self._client.get(
@@ -893,10 +914,13 @@ class Fetcher:
                     )
                 return hits_out
 
-            if settings.serpapi_api_key:
+            if settings.serper_api_key and time.monotonic() >= _provider_cooldown_until.get("serper", 0.0):
+                coros.append(("serper", _call_serper()))
+                tried_in_fusion.add("serper")
+            if settings.serpapi_api_key and time.monotonic() >= _provider_cooldown_until.get("serpapi", 0.0):
                 coros.append(("serpapi", _call_serpapi()))
                 tried_in_fusion.add("serpapi")
-            if settings.you_api_key:
+            if settings.you_api_key and time.monotonic() >= _provider_cooldown_until.get("you", 0.0):
                 coros.append(("you", _call_you()))
                 tried_in_fusion.add("you")
             if settings.tavily_api_key and time.monotonic() >= _provider_cooldown_until.get("tavily", 0.0):
