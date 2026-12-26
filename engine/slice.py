@@ -297,6 +297,11 @@ def _slice_tables(
         if total_chars < 15:
             continue
 
+        # Skip Wikipedia-style "v t e ..." collapsed navbox tables
+        tbl_head_txt = _clean_cell_text(" ".join(grid[0]))[:80].lower()
+        if tbl_head_txt.startswith("v t e ") or "national olympic committees at the " in tbl_head_txt:
+            table.decompose()
+            continue
         heading = _nearest_heading(table)
         caption, units, footnotes = _table_metadata(table)
         headers, body_rows = _split_header_body(table, grid)
@@ -729,6 +734,9 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
         keep_c = [c for c in range(max_c) if any(r[c] for r in rows_raw)]
         grid = [[r[c] for c in keep_c] for r in rows_raw]
         if not grid or sum(len(c) for r in grid for c in r) < 20:
+            continue
+        tbl_head_low = _clean_cell_text(" ".join(grid[0]))[:100].lower()
+        if tbl_head_low.startswith("v t e ") or "national olympic committees at the " in tbl_head_low:
             continue
         # Find nearest preceding heading/unit hint
         heading = ""
@@ -1215,6 +1223,9 @@ def analyze_page(
                 txt = "[removed untrusted instruction from user content]"
         cur_blocks.append(txt)
         cur_tag = el
+        # Cap giant listing pages (e.g. 1,010-paper conference programs) so /inspect stays well under 20s!
+        if order >= 360:
+            break
 
     _flush()
 

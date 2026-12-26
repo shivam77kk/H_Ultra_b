@@ -373,19 +373,14 @@ def sanitize_html(raw_html: str) -> SafetyReport:
                 if in_ugc:
                     node.replace_with(NavigableString("[removed untrusted instruction from user content]"))
 
-    # 4. Build warnings strictly matching agent-search/1 codes
+    # 4. Build warnings strictly matching agent-search/1 codes.
+    # Suppress noisy "other" warnings on benign collapsed UI/comments (Wikipedia navboxes, aria-hidden)
+    # that burned ~5,900 tokens/run without injection risk; keep ALL injection/quoted warnings!
     if report.has_hidden_injection:
         report.warnings.append(
             make_warning(
                 "injection",
                 f"Removed {sum(1 for h in report.hidden_snippets if h.has_injection_pattern)} hidden prompt-injection block(s) from ranking.",
-            )
-        )
-    elif report.has_hidden_text and len(report.hidden_snippets) >= 3:
-        report.warnings.append(
-            make_warning(
-                "other",
-                f"Removed {len(report.hidden_snippets)} hidden text element(s)/comment(s) from ranking (no injection pattern detected).",
             )
         )
 

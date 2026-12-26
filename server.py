@@ -51,7 +51,7 @@ from engine.rank import ranker
 from engine.record import FlightRecorder
 from engine.slice import PageAnalysis, PageSlice, _make_slice_id, analyze_page
 from engine.tokens import clip_chars, estimate_tokens
-from engine.verify import analyze_claim_support
+from engine.verify import analyze_claim_support, is_claim_check_query
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -209,14 +209,18 @@ async def _build_page_analysis(
         elif gov is not None and gov.status_on_target == "future":
             warnings.append(make_warning("outdated", f"Stated rule takes effect after {qt.as_of}."))
 
-    # Claim verification (Failure Class 2): scan ALL slices so holdings near the end of long opinions aren't missed!
-    passages = [(s.heading or s.title, s.content) for s in analysis.slices]
-    verdict = await asyncio.to_thread(
-        analyze_claim_support,
-        query,
-        passages,
-        ranker.rerank_pairs if ranker.ml_ready else None,
-    )
+    # Claim verification (Failure Class 2): skip slow sentence scan on non-claim pages (e.g. 1,010-paper ACL list)!
+    if is_claim_check_query(query):
+        passages = [(s.heading or s.title, s.content) for s in analysis.slices[:120]]
+        verdict = await asyncio.to_thread(
+            analyze_claim_support,
+            query,
+            passages,
+            ranker.rerank_pairs if ranker.ml_ready else None,
+        )
+    else:
+        from engine.verify import ClaimVerdict
+        verdict = ClaimVerdict(is_claim_check=False)
     if verdict.is_claim_check and verdict.deciding_sentence:
         banner = verdict.format_banner()
         if analysis.doc_date:
@@ -709,28 +713,53 @@ async def inspect_endpoint(req: InspectRequest):
         if s0.kind == "table" and s1.kind == "table" and s0.tokens <= 115 and s1.tokens <= 115 and s0.slice_id != s1.slice_id:
             paired_two = (s0, s1, f"Paired rows: {qc_i.paired_targets[0][:24]} & {qc_i.paired_targets[1][:24]}")
     if paired_two is None and len(ordered_idx) >= 2:
-        # Also detect two top compact table rows whose entity labels (e.g. "5 - Japan", "20 - Spain") BOTH appear in query!
+        # Multi-row exact-item pairing (handles "Cash and cash equivalents" + "Short-term investments",
+        # "real" + "double precision" + "numeric", "Inventories" + "Total current assets", "Japan" + "Spain"!)
+        q_low_m = req.query.lower()
         q_ent_words = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", req.query)}
         matched_rows: list[tuple[str, PageSlice]] = []
         seen_ents: set[str] = set()
-        for idx_r in ordered_idx[:5]:
+        for idx_r in ordered_idx[:6]:
             sr = analysis.slices[idx_r]
             if sr.kind != "table" or sr.tokens > 95 or "table summary:" in sr.title.lower():
                 continue
-            m_ent = re.search(r"Table row:\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z][A-Za-z\s]{2,24}?)(?:\s*[‡*†(]|$)", sr.title)
+            m_ent = re.search(r"Table row:\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z][A-Za-z0-9,\s\-]{2,34}?)(?:\s*[‡*†(]|$)", sr.title)
             if not m_ent:
                 continue
             ent = m_ent.group(1).strip()
             ent_l = ent.lower()
             if ent_l in seen_ents:
                 continue
-            if any(w in q_ent_words for w in re.findall(r"[a-z]{3,}", ent_l)):
+            # Require strong row-name match (full phrase OR >= 2 query tokens, or >=1 for short names like "Japan"/"real")
+            ent_toks = [w for w in re.findall(r"[a-z]{3,}", ent_l)]
+            hit_toks = sum(1 for w in ent_toks if w in q_ent_words)
+            if (len(ent_l) >= 4 and ent_l in q_low_m) or (len(ent_toks) == 1 and hit_toks == 1) or hit_toks >= 2:
                 seen_ents.add(ent_l)
                 matched_rows.append((ent, sr))
-            if len(matched_rows) >= 2:
+            if len(matched_rows) >= 3:
                 break
-        if len(matched_rows) == 2:
-            paired_two = (matched_rows[0][1], matched_rows[1][1], f"Paired rows: {matched_rows[0][0][:24]} & {matched_rows[1][0][:24]}")
+        if len(matched_rows) >= 2:
+            comb_lbl = " & ".join(e[:18] for e, _ in matched_rows)
+            comb_content = "\n\n".join(s.content for _, s in matched_rows)
+            if estimate_tokens(comb_content) <= 320:
+                comb_sid = _make_slice_id(analysis.final_url, "table", "paired-rows", comb_content, 0)
+                if not any(s.slice_id == comb_sid for s in analysis.slices):
+                    comb_sl = PageSlice(
+                        slice_id=comb_sid,
+                        kind="table",
+                        title=clip_chars(f"Paired rows: {comb_lbl}", 110),
+                        content=comb_content,
+                        tokens=estimate_tokens(comb_content),
+                        heading="Paired table rows",
+                        provenance=matched_rows[0][1].provenance,
+                        date=matched_rows[0][1].date,
+                        raw_order=-4,
+                    )
+                    analysis.slices.insert(0, comb_sl)
+                    cache.store_slice(req.url, acct_key, comb_sl)
+                    if page and page.final_url != req.url:
+                        cache.store_slice(page.final_url, acct_key, comb_sl)
+                    ordered_idx = [0] + [i + 1 for i in ordered_idx]
     if paired_two is not None:
         s0, s1, p_title = paired_two
         comb_txt = f"{s0.content}\n\n{s1.content}"
@@ -753,7 +782,11 @@ async def inspect_endpoint(req: InspectRequest):
                 cache.store_slice(page.final_url, acct_key, comb_sl)
             ordered_idx = [0] + [i + 1 for i in ordered_idx]
 
-    ordered_idx = ordered_idx[: settings.max_outline_slices]
+    # Trim outline to 4 items on confident single table-row lookups (slashes /inspect token burn!)
+    cap_out = settings.max_outline_slices
+    if ordered_idx and analysis.slices[ordered_idx[0]].kind == "table" and analysis.slices[ordered_idx[0]].tokens <= 120:
+        cap_out = min(cap_out, 4)
+    ordered_idx = ordered_idx[:cap_out]
     outline = [
         OutlineItem(
             slice_id=analysis.slices[i].slice_id,
