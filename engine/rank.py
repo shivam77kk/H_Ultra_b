@@ -964,10 +964,27 @@ class HybridRanker:
                         src_adj += 2.20
                     elif re.search(r"\b(?:husband\s+of|son-in-law|\bhe\s+was\b|\bhis\s+wife\b)\b", d_txt_g):
                         src_adj -= 3.20
-            if d.get("exact_bio_match") is True or d.get("exact_release_match") is True:
+            if d.get("exact_release_match") is True:
+                src_adj += 12.00
+            elif d.get("exact_bio_match") is True and re.search(
+                r"\b(?:birth|born|biography|who\s+was|who\s+designed|architect|designer|explorer|scientist|inventor)\b",
+                q_low_d,
+            ):
                 src_adj += 12.00
             if d.get("docket_verified") is True:
                 src_adj += 5.00
+            # Demote HTTP-403/blocked non-EDGAR, non-court open-web hosts when live authoritative mirrors exist
+            if (
+                d.get("blocked_host") is True
+                and not is_court_q
+                and "sec.gov" not in url_l
+                and any(
+                    not d0.get("blocked_host")
+                    and re.search(r"(?:en\.wikipedia\.org/wiki/|\.(?:gov|edu)(?:/|$))", str(d0.get("url", "")).lower())
+                    for d0 in docs
+                )
+            ):
+                src_adj -= 2.50
             # Demote ticket resellers and medical/paywall stub pages
             if re.search(r"(?:-tickets\.com|getyourguide\.com|viator\.com|klook\.com|tiqets\.com)", url_l):
                 src_adj -= 1.40

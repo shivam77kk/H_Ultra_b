@@ -812,7 +812,10 @@ async def _run_find_pipeline(
                 cand_dl = min(deadline_at - 3.5, time.monotonic() + 2.8)
                 pg = await fetcher.fetch(hit.url, account=req.account, deadline_at=cand_dl)
                 if pg.error or not pg.body_text or pg.locked:
-                    return _hit_to_doc(hit)
+                    d_err = _hit_to_doc(hit)
+                    if pg.status_code in {401, 403}:
+                        d_err["blocked_host"] = True
+                    return d_err
                 raw_txt = re.sub(r"<!--.*?-->", " ", pg.body_text[:120_000], flags=re.S)
                 raw_txt = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", raw_txt, flags=re.S | re.I)
                 raw_txt = re.sub(r"<[a-z0-9]+[^>]+style=[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^\"']*[\"'][^>]*>.*?</[a-z0-9]+>", " ", raw_txt, flags=re.S | re.I)
