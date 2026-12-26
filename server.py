@@ -818,7 +818,7 @@ async def _run_find_pipeline(
                     return d_err
                 raw_txt = re.sub(r"<!--.*?-->", " ", pg.body_text[:120_000], flags=re.S)
                 raw_txt = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", raw_txt, flags=re.S | re.I)
-                raw_txt = re.sub(r"<[a-z0-9]+[^>]+style=[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^\"']*[\"'][^>]*>.*?</[a-z0-9]+>", " ", raw_txt, flags=re.S | re.I)
+                raw_txt = re.sub(r"<[a-z0-9]+[^>]+style=[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\.0+)?(?:px|em|rem|%)?\b|opacity\s*:\s*0(?:\.0+)?\b|scale[xy]?\(\s*0(?:\.0+)?\s*\))[^\"']*[\"'][^>]*>.*?</[a-z0-9]+>", " ", raw_txt, flags=re.S | re.I)
                 plain = " ".join(re.sub(r"<[^>]+>", " ", raw_txt).split())[:1200]
                 fetched_htmls.append((pg.final_url or hit.url, pg.body_text[:120_000]))
                 d = _hit_to_doc(hit, snippet_override=f"{hit.snippet} {plain}".strip())
@@ -929,18 +929,21 @@ async def _run_find_pipeline(
             cu_g = canonicalize_url(go_u)
             if cu_g not in seen_urls:
                 seen_urls.add(cu_g)
-                docs.insert(
-                    0,
-                    _hit_to_doc(
-                        SearchHit(
-                            url=go_u,
-                            title=f"Go {pick_ver} is released!" + (f" ({pick_date})" if pick_date else ""),
-                            snippet=f"Go {pick_ver}.0 released {pick_date or ''}".strip(),
-                            date=pick_date,
-                            source="endoflife_go",
-                        )
-                    ),
+                d_go_new = _hit_to_doc(
+                    SearchHit(
+                        url=go_u,
+                        title=f"Go {pick_ver} is released!" + (f" ({pick_date})" if pick_date else ""),
+                        snippet=f"Go {pick_ver}.0 released {pick_date or ''}".strip(),
+                        date=pick_date,
+                        source="endoflife_go",
+                    )
                 )
+                d_go_new["exact_release_match"] = True
+                docs.insert(0, d_go_new)
+            else:
+                for d_ex_g in docs:
+                    if re.search(rf"/(?:blog|doc)/go{re.escape(pick_ver)}(?:/|$)", str(d_ex_g.get("url", "")).lower()):
+                        d_ex_g["exact_release_match"] = True
         elif len(lts_vers) >= 2:
             sorted_lts = sorted(lts_vers, key=lambda vk: (eol_dates.get(vk, ""), vk), reverse=True)
             pick_pos = 1 if qt.wants_prior_edition else 0
@@ -975,9 +978,17 @@ async def _run_find_pipeline(
             # Upgrade mismatched docs branch (/en/6.0/releases/5.2/) to canonical matching-version URL (/en/5.2/releases/5.2/) in place
             # (avoids duplicate-snippet shingling dropping the canonical branch!)
             for d_cv in docs[:6]:
-                m_cv = re.match(r"^(https?://[^/]+/en/)(\d+\.\d+)(/releases/(\d+\.\d+)/?)$", str(d_cv.get("url", "")), re.I)
+                u_cv = str(d_cv.get("url", ""))
+                m_cv = re.match(r"^(https?://[^/]+/en/)(\d+\.\d+)(/releases/(\d+\.\d+)/?)$", u_cv, re.I)
                 if m_cv and m_cv.group(2) != m_cv.group(4) and m_cv.group(4) == pick_ver:
                     d_cv["url"] = f"{m_cv.group(1)}{pick_ver}/releases/{pick_ver}/"
+                    d_cv["exact_release_match"] = True
+                    if pick_date and not d_cv.get("date"):
+                        d_cv["date"] = pick_date
+                elif re.search(
+                    rf"(?:/releases/{re.escape(pick_ver)}(?:/|$)|-{pick_maj}-{pick_min}-0-released(?:/|$))",
+                    u_cv.lower(),
+                ):
                     d_cv["exact_release_match"] = True
                     if pick_date and not d_cv.get("date"):
                         d_cv["date"] = pick_date
@@ -2000,7 +2011,16 @@ async def _run_find_pipeline(
                 limit = 1
             elif docs[ranked[0].index].get("nobel_api_match") is True and exact_nobel_n >= 1 and "/facts/" in top_u:
                 limit = 2 if re.search(r"\b(?:co-laureate|co-award|shared|joint|discovery|later)\b", req.query, re.I) else 1
+            elif docs[ranked[0].index].get("exact_release_match") is True and not re.search(r"\b(?:both|compare|versus|vs\.?)\b", req.query, re.I):
+                limit = 1
+            elif re.match(
+                r"^https?://[^/]+/(?:pep-\d+|rfc/rfc\d+(?:\.html)?|docs/\d+/[a-z0-9\-]+\.html|releaselog/\d+_\d+_0\.html|\d{4}\.[a-z0-9\-]+\.0\.pdf)/?$",
+                top_u,
+            ) and not re.search(r"\b(?:both|compare|versus|vs\.?)\b", req.query, re.I):
+                limit = 1
             elif is_claim_check_query(req.query):
+                limit = min(2, len(ranked))
+            elif "/archives/edgar/data/" in top_u and re.search(r"\b(?:10-k|annual\s+report|balance\s+sheet)\b", req.query, re.I):
                 limit = min(2, len(ranked))
             elif len(ranked) >= 3:
                 limit = 3
@@ -2014,6 +2034,7 @@ async def _run_find_pipeline(
         # and zero-padded vs unpadded SEC EDGAR CIK paths (e.g. /data/0000051143/ vs /data/51143/)
         dedup_ranked: list = []
         seen_rfc_urls: set[str] = set()
+        seen_edgar_acc: set[str] = set()
         for rc in ranked:
             u_norm = re.sub(r"(/rfc/rfc\d+)\.html?$", r"\1", canonicalize_url(docs[rc.index]["url"]))
             u_norm = re.sub(r"^https?://(?:www\d*\.)?", "https://", u_norm, flags=re.I)
@@ -2026,6 +2047,13 @@ async def _run_find_pipeline(
             u_norm = re.sub(r"(/archives/edgar/data/)0+(\d+/)", r"\1\2", u_norm, flags=re.I)
             if u_norm in seen_rfc_urls:
                 continue
+            # Collapse duplicate files inside the same SEC EDGAR filing accession (e.g. ibm-20231231.htm + ibm-20231231_d2.htm)
+            m_acc = re.search(r"/archives/edgar/data/\d+/(\d{18})/", u_norm, flags=re.I)
+            if m_acc:
+                acc_id = m_acc.group(1)
+                if acc_id in seen_edgar_acc:
+                    continue
+                seen_edgar_acc.add(acc_id)
             seen_rfc_urls.add(u_norm)
             dedup_ranked.append(rc)
         final_ranked = dedup_ranked[:limit]
@@ -2665,12 +2693,14 @@ async def inspect_endpoint(req: InspectRequest):
     if merged_child_ids:
         ordered_idx = [i for i in ordered_idx if analysis.slices[i].slice_id not in merged_child_ids]
 
-    # Trim outline to 2 ONLY on medal_table / census single-row lookups (keeps A7-15 3-row XML + A1-18/20/21 all solved!)
+    # Trim outline to 2 on medal_table/census, 3 on single-table exact-row matches (SEC 10-K/IANA/PG)
     cap_out = settings.max_outline_slices
     if ordered_idx and analysis.slices[ordered_idx[0]].kind == "table":
         u_low_o = analysis.final_url.lower()
         if ("medal_table" in u_low_o or "_census" in u_low_o) and analysis.slices[ordered_idx[0]].tokens <= 110:
             cap_out = min(cap_out, 2)
+        elif ("/archives/edgar/" in u_low_o or re.search(r"/docs/\d+/[a-z0-9\-]+\.html", u_low_o)) and analysis.slices[ordered_idx[0]].tokens <= 180:
+            cap_out = min(cap_out, 3)
         elif analysis.slices[ordered_idx[0]].tokens <= 120:
             cap_out = min(cap_out, 4)
     ordered_idx = ordered_idx[:cap_out]

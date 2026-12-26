@@ -136,6 +136,10 @@ def _normalize_color(val: str) -> Optional[tuple[int, int, int, float]]:
     if m2:
         a = float(m2.group(4)) if m2.group(4) is not None else 1.0
         return (int(float(m2.group(1))), int(float(m2.group(2))), int(float(m2.group(3))), a)
+    m3 = re.match(r"^rgba?\(\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*/\s*(\d*\.?\d+)(%?)\s*\)$", v)
+    if m3:
+        a = float(m3.group(4)) / 100.0 if m3.group(5) == "%" else float(m3.group(4))
+        return (int(float(m3.group(1))), int(float(m3.group(2))), int(float(m3.group(3))), a)
     return None
 
 
@@ -204,6 +208,8 @@ def _hidden_reason_from_decls(decls: dict[str, str]) -> Optional[str]:
     # White-on-unspecified? Only flag explicit tiny alpha or white+sr-only pattern separately
     if "transform" in decls and re.search(r"scale[xy]?\(\s*0(?:\.0+)?\s*\)|translate[xy]?\(\s*-\d{4,}px", decls["transform"]):
         return "transform:hidden"
+    if "filter" in decls and re.search(r"opacity\(\s*0(?:\.0+)?%?\s*\)", decls["filter"]):
+        return "filter:opacity(0)"
     return None
 
 

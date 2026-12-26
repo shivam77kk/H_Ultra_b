@@ -919,15 +919,7 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
                             seen_pair.add(p)
                             keep_cols.append((h_clean, val))
             if keep_cols:
-                content = (
-                    f"{meta}\n| "
-                    + " | ".join(h for h, _ in keep_cols)
-                    + " |\n| "
-                    + " | ".join("---" for _ in keep_cols)
-                    + " |\n| "
-                    + " | ".join(v for _, v in keep_cols)
-                    + " |"
-                )
+                content = f"{meta}\n" + " | ".join(f"{h}: {v}" for h, v in keep_cols)
             else:
                 content = meta
             slices.append(
@@ -1508,6 +1500,13 @@ def analyze_page(
                 if pt in {"imageobject", "breadcrumblist", "website", "organization", "webpage", "itemlist"}:
                     continue
             j_slices, order = _slice_structured_json(payload, eff_url, doc_date, order)
+            from engine.safety import looks_like_injection as _xj_inj, strip_zero_width as _xj_zw
+            from engine.models import make_warning as _xj_mkw
+            for _jsl in j_slices:
+                _jsl.content = _xj_zw(_jsl.content)
+                if "[removed untrusted instruction" in _jsl.content or _xj_inj(_jsl.content):
+                    warnings.append(_xj_mkw("injection", "Embedded/XHR JSON contains instruction-like text; treated strictly as untrusted data."))
+                    _jsl.provenance = "user-comment" if _jsl.provenance == "official" else _jsl.provenance
             slices.extend(j_slices)
 
     # Deduplicate near-identical slice text within this page
