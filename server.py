@@ -358,10 +358,20 @@ async def _run_find_pipeline(
         found, w, backend_used = await fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at)
         warnings.extend(w)
         _add_hits(found)
-        # Role-intent discovery (B9): interleave role-focused hits so they enter fetch_targets[:8]!
+        # Role-intent discovery (B9): map broad reader function to doc facets & strip "review" noise!
         if req.role and req.role.strip() and time.monotonic() < deadline_at - 5.0:
+            r_low = req.role.strip().lower()
+            base_q_clean = re.sub(r"\b(?:cross-functional\s+)?(?:launch|production)\s+review\b", "", req.query, flags=re.I).strip() or req.query
+            if re.search(r"\b(?:finance|billing|budget|cost|procurement|cfo)\b", r_low):
+                role_search_q = f"{base_q_clean} pricing billing"
+            elif re.search(r"\b(?:security|infosec|appsec|compliance|audit|ciso)\b", r_low):
+                role_search_q = f"{base_q_clean} security isolation compliance"
+            elif re.search(r"\b(?:engineer|engineering|developer|backend|infra|sre|platform|architect)\b", r_low):
+                role_search_q = f"{base_q_clean} limits quotas documentation"
+            else:
+                role_search_q = f"{req.query} {req.role.strip()}"
             role_res = await fetcher.search_open_web(
-                f"{req.query} {req.role.strip()}", max_results=6, deadline_at=deadline_at
+                role_search_q, max_results=6, deadline_at=deadline_at
             )
             role_hits = role_res[0]
             if role_hits:
@@ -497,7 +507,7 @@ async def _run_find_pipeline(
         kept_docs = [docs[rc.index] for rc in ranked]
         kept_scores = [rc.score for rc in ranked]
         chosen_pos, labels, coverage_report = select_covering_set(
-            kept_docs, kept_scores, sub_qs, max_results=settings.default_find_results
+            kept_docs, kept_scores, sub_qs, max_results=max(settings.default_find_results, min(6, len(sub_qs) + 2))
         )
         final_ranked = []
         for pos in chosen_pos:

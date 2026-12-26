@@ -232,7 +232,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia)\.|baike\.baidu\.com)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle)\.|baike\.baidu\.com)", u):
                 return True
             m_l = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", u)
             if m_l and m_l.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
@@ -356,6 +356,19 @@ class HybridRanker:
                 src_adj += 0.24
             if is_10k_q and "/archives/edgar/data/" in url_l:
                 src_adj += 0.55
+            if re.search(r"\brfc\s+\d+\b", q_low_d):
+                if re.search(r"/rfc/rfc\d+", url_l):
+                    src_adj += 0.75
+                elif "github.com/" in url_l or "/doc/rfc" in url_l:
+                    src_adj -= 0.45
+            if re.search(r"(?:/@[a-z0-9_.-]+/|/reviews?(?:/|$|\?)|substack\.com)", url_l) and not re.search(r"\b(?:user\s+reviews?|customer\s+reviews?)\b", q_low_d):
+                src_adj -= 0.42
+            if re.search(r"(?:^https?://(?:docs|developers|reference|api)\.|/(?:pricing|quotas|limits|security(?:-model)?|securing)(?:/|$|\?))", url_l):
+                src_adj += 0.35
+            if re.search(r"(?:/wiki/|/prizes/|/assignments/|/biographical/)", url_l):
+                src_adj += 0.25
+            if re.search(r"(?:/blog/|/obituaries/|/research-starters/|/tours-|/guided-tours/)", url_l) and not re.search(r"\b(?:blog|opinion)\b", q_low_d):
+                src_adj -= 0.28
             if "medal table" in q_low_d and "medal_table" in url_l:
                 src_adj += 0.45
             if re.search(r"\b(?:majority\s+opinion|u\.s\.\s+\d+|holding|case\s+law|claim)\b", q_low_d):
@@ -557,6 +570,23 @@ class HybridRanker:
                 base += 0.20
                 if "[PDF Table]" in sl.title:
                     base += 0.18
+                # Demote TOC/index/equity-rollforward/cash-flow delta rows & digit-less financial rows
+                c_low_s = sl.content.lower()
+                if re.search(r"\b(?:index\s+to\s+consolidated|balance\s+at\s+(?:august|december|june|september|january)|statements?\s+of\s+operations\s+for\s+the\s+years\s+ended)\b", c_low_s):
+                    base -= 0.65
+                if qc.wants_face_table and re.search(r"\b(?:cash\s+flows?|operating\s+activities|fiscal\s+years?\s+ended|adjustments\s+to\s+reconcile)\b", c_low_s):
+                    base -= 0.75
+                if qc.wants_face_table and "| ) |" in sl.content:
+                    base -= 0.60
+                if re.search(r"\b(?:10-k|balance\s+sheet|assets|goodwill|inventories|deferred\s+tax|property,?\s+plant)\b", q_low) and not re.search(r"\d[\d,]*", sl.content.split("\n", 1)[-1]):
+                    base -= 0.55
+                # Boost row whose first cell matches exact financial query phrase
+                m_row = re.search(r"Table row:\s*([^(]+)", sl.title)
+                if m_row:
+                    r_name = re.sub(r"[^a-z0-9\s]", " ", m_row.group(1).lower()).strip()
+                    q_norm = re.sub(r"[^a-z0-9\s]", " ", q_low)
+                    if len(r_name) >= 6 and r_name in q_norm:
+                        base += 0.60
             if sl.kind == "table" and sl.tokens <= 140 and re.search(r"\b\d+\b", sl.content):
                 # Reward compact measured/data tables so they aren't hidden behind prose summaries!
                 if re.search(r"\b(?:measured|test|benchmark|server|jobs?|memory|latency|mb|ms|weeks?|ordinance|lost)\b", f"{q_low} {sl.content.lower()}"):

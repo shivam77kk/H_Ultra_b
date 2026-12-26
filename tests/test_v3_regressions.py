@@ -437,5 +437,56 @@ def test_v7_role_ml_mobile_kitchen_transcript_filter_and_table_cap() -> None:
     assert all(s.tokens <= 360 for s in pa.slices if s.kind == "table")
 
 
+def test_v8_xml_registry_svg_logo_rfc_and_toc_row_demotion() -> None:
+    """Regression V8: XML <record> table slicing, skip brand-logo SVGs, /rfc/rfcN priority, TOC row demotion."""
+    from engine.charts import extract_charts
+
+    # 1. XML registry slicing (e.g. character sets / HTTP status codes)
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <registry><title>Sample Charset Registry</title><updated>2026-01-15</updated>
+      <record><name>UTF-16BE</name><value>1013</value><description>Big-endian UTF-16</description></record>
+      <record><name>UTF-16LE</name><value>1014</value><description>Little-endian UTF-16</description></record>
+    </registry>"""
+    pa_x = analyze_page(xml, "https://example.org/assignments/charsets.xml", content_type="application/xml")
+    assert len(pa_x.slices) == 2
+    assert "| UTF-16BE |" in pa_x.slices[0].content
+    assert "| 1013 |" in pa_x.slices[0].content
+
+    # 2. Brand logo SVG skipped
+    charts = extract_charts('<html><body><svg aria-label="Acme Logo" width="120" height="30"><path d="M0 0h10v10"/></svg></body></html>', "https://example.org/")
+    assert charts == []
+
+    # 3. RFC full document beats github markdown summary
+    r = HybridRanker()
+    docs_rfc = [
+        {"url": "https://github.com/user/proj/blob/main/RFC_9111_SPEC.md", "title": "RFC 9111 Summary", "text": "RFC 9111 heuristic freshness"},
+        {"url": "https://www.rfc-editor.org/rfc/rfc9111.html", "title": "RFC 9111 HTTP Caching", "text": "RFC 9111 heuristic freshness"},
+    ]
+    assert "/rfc/rfc9111" in docs_rfc[r.rank_documents("RFC 9111 heuristic freshness", docs_rfc)[0].index]["url"]
+
+    # 4. Financial table row with real value beats TOC/index row
+    html_10k = """<html><body><table><thead><tr><th>Item</th><th>2023</th><th>2022</th></tr></thead><tbody>
+      <tr><td>Index to Consolidated Financial Statements</td><td></td><td></td></tr>
+      <tr><td>Property, plant and equipment, net</td><td>43,715</td><td>42,117</td></tr>
+    </tbody></table></body></html>"""
+    pa_f = analyze_page(html_10k, "https://example.org/filing.htm")
+    top = r.rank_slices("Apple FY2023 balance sheet Property, plant and equipment, net", pa_f.slices, max_items=2)
+    assert "43,715" in pa_f.slices[top[0]].content
+
+    # 5. Balance-sheet query demotes Cash Flow delta row in favor of Balance Sheet row
+    html_cf = """<html><body>
+      <table><thead><tr><th>Fiscal Years Ended</th><th>Feb 2, 2019</th><th>Feb 3, 2018</th></tr></thead>
+      <tbody><tr><td>Merchandise inventories</td><td>(194</td><td>)</td></tr></tbody></table>
+      <h2>Consolidated Balance Sheets</h2>
+      <table><thead><tr><th>As of</th><th>Feb 2, 2019</th><th>Feb 3, 2018</th></tr></thead>
+      <tbody><tr><td>Merchandise inventories</td><td>5,409</td><td>5,209</td></tr></tbody></table>
+    </body></html>"""
+    pa_cf = analyze_page(html_cf, "https://example.org/bby.htm")
+    top_cf = r.rank_slices("Best Buy FY2019 Consolidated Balance Sheets Merchandise inventories", pa_cf.slices, max_items=2)
+    assert "5,409" in pa_cf.slices[top_cf[0]].content
+
+
+
+
 
 

@@ -358,8 +358,12 @@ def extract_charts(raw_html: str, base_url: str = "", extra_json_payloads: Optio
         texts = [" ".join(t.get_text(" ", strip=True).split()) for t in svg.find_all("text")]
         texts = [t for t in texts if t]
 
-        # Skip small decorative icons
+        # Skip small decorative icons and brand/wordmark logos (e.g. "Medium Logo")
         if (0 < w <= 48 and 0 < h <= 48) and not data_points and not figcaption_txt:
+            continue
+        if re.search(r"\b(?:logo|wordmark|favicon|avatar|badge|icon|lock|menu|search|close|arrow|chevron)\b", f"{svg_title} {aria}", re.I) and not data_points and not figcaption_txt:
+            continue
+        if not data_points and not figcaption_txt and len(texts) < 2 and len(svg_title.split()) <= 1 and not re.search(r"\d", f"{svg_title} {aria} {svg_desc}"):
             continue
         if not (svg_title or svg_desc or aria or figcaption_txt or data_points or len(texts) >= 4):
             continue

@@ -875,6 +875,66 @@ def analyze_page(
                 plain_text=plain_t,
             )
 
+    # Handle pure XML registry documents (e.g. IANA character-sets / http-status-codes XML)
+    if ("xml" in content_type.lower() and "html" not in content_type.lower()) or raw_html.lstrip().startswith("<?xml"):
+        try:
+            xml_soup = BeautifulSoup(raw_html, "xml")
+            recs = xml_soup.find_all("record")
+            if not recs:
+                recs = xml_soup.find_all("entry")
+            if recs:
+                x_slices: list[PageSlice] = []
+                title_tag = xml_soup.find("title")
+                x_title = _clean_cell_text(title_tag.get_text(" ", strip=True)) if title_tag else (url.rsplit("/", 1)[-1] or url)
+                up_tag = xml_soup.find("updated")
+                x_date = _clean_cell_text(up_tag.get_text(strip=True))[:10] if up_tag else None
+                for ri, rec in enumerate(recs[:250]):
+                    fields: list[tuple[str, str]] = []
+                    for child in rec.find_all(True, recursive=False):
+                        ct = _clean_cell_text(child.get_text(" ", strip=True))
+                        if ct:
+                            fields.append((child.name, ct[:160]))
+                    if not fields:
+                        continue
+                    r_lbl = fields[0][1][:40]
+                    content = (
+                        f"Table: {x_title}"
+                        + (f" | Date: {x_date}" if x_date and re.match(r"^\d{4}-\d{2}-\d{2}$", x_date) else "")
+                        + "\n| " + " | ".join(k for k, _ in fields) + " |"
+                        + "\n| " + " | ".join("---" for _ in fields) + " |"
+                        + "\n| " + " | ".join(v for _, v in fields) + " |"
+                    )
+                    x_slices.append(
+                        PageSlice(
+                            slice_id=_make_slice_id(eff_url, "table", f"{x_title}-{r_lbl}", content, ri),
+                            kind="table",
+                            title=clip_chars(f"[Official] Record: {r_lbl} ({x_title})", 110),
+                            content=content,
+                            tokens=estimate_tokens(content),
+                            heading=x_title,
+                            provenance="official",
+                            date=x_date if x_date and re.match(r"^\d{4}-\d{2}-\d{2}$", x_date) else None,
+                            raw_order=ri,
+                        )
+                    )
+                if x_slices:
+                    plain_x = "\n\n".join(s.content for s in x_slices[:100])
+                    return PageAnalysis(
+                        url=url,
+                        final_url=eff_url,
+                        title=x_title,
+                        doc_date=x_date if x_date and re.match(r"^\d{4}-\d{2}-\d{2}$", x_date) else None,
+                        full_text_tokens=estimate_tokens(raw_html),
+                        slices=x_slices,
+                        warnings=warnings,
+                        safety=SafetyReport(cleaned_html=""),
+                        charts=[],
+                        rule_events=[],
+                        plain_text=plain_x,
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+
     # Handle pure JSON API documents cleanly
     if "application/json" in content_type.lower() or (raw_html.lstrip().startswith(("{", "[")) and "<html" not in raw_html[:500].lower()):
         import json
