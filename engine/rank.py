@@ -880,6 +880,19 @@ class HybridRanker:
                     t_core_ns = re.sub(r"\s*[-–|]\s*wikipedia.*$", "", str(d.get("title", "")).lower()).strip()
                     if t_core_ns and len(t_core_ns) >= 4 and t_core_ns in q_low_d:
                         src_adj += 3.60
+                    elif any(
+                        re.search(r"\bnamed\s+(?:for|after)\s+[A-Z]", f"{d0.get('title','')} {d0.get('text','')}")
+                        for d0 in docs
+                    ):
+                        # Demote rival geographic/subject articles (e.g. Columbia River vs Fraser River) that do NOT
+                        # state a namesake relationship and aren't named in any namesake-confirming sibling snippet
+                        ns_blob = " ".join(
+                            f"{d0.get('title','')} {d0.get('text','')}"
+                            for d0 in docs
+                            if re.search(r"\bnamed\s+(?:for|after)\s+[A-Z]", f"{d0.get('title','')} {d0.get('text','')}")
+                        ).lower()
+                        if t_core_ns and len(t_core_ns) >= 4 and t_core_ns not in ns_blob:
+                            src_adj -= 2.80
                 if url_l.startswith("http://") and not re.search(r"\.(?:gov|edu|org)(?:/|$)", url_l):
                     src_adj -= 2.40
                 if "en.wikipedia.org/wiki/" not in url_l and not re.search(r"\.(?:gov|edu)(?:/|$)", url_l):
@@ -984,7 +997,13 @@ class HybridRanker:
             if re.search(r"(?:/wiki/|/prizes/|/assignments/|/biographical/)", url_l):
                 src_adj += 0.25
             if re.search(r"(?:/blog/|/obituaries/|/research-starters/|/tours-|/guided-tours/|physicstribune\.com|humansofhistory\.com|extime\.com|tours-in-paris\.com|faculty_scholarship)", url_l) and not re.search(r"\b(?:blog|opinion)\b", q_low_d):
-                src_adj -= 0.35
+                if "/blog/" in url_l and any(
+                    re.search(r"(?:en\.wikipedia\.org/wiki/|\.(?:edu|gov)(?:/|$))", str(d0.get("url", "")).lower())
+                    for d0 in docs
+                ):
+                    src_adj -= 2.00
+                else:
+                    src_adj -= 0.35
             if "medal table" in q_low_d and "medal_table" in url_l:
                 src_adj += 0.65
                 if "en.wikipedia.org" in url_l:
