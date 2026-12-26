@@ -2392,6 +2392,98 @@ async def inspect_endpoint(req: InspectRequest):
                     cache.store_slice(page.final_url, acct_key, comb_fin_sl)
                 ordered_idx = [0] + [i + 1 for i in ordered_idx]
 
+    # Finance pricing free-tier numeric confirmation: when outline[0] spells out free tier requests in words
+    # (e.g. "one million requests") without digits, append the page's concise numeric free-tier sentence.
+    if (
+        ordered_idx
+        and role
+        and re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", role, re.I)
+        and re.search(r"\bone\s+million\s+requests\b", analysis.slices[ordered_idx[0]].content, re.I)
+        and not re.search(r"\b1(?:\s*,?\s*000\s*,?\s*000|\s*million|\s*m)\s+requests?\b", analysis.slices[ordered_idx[0]].content, re.I)
+    ):
+        num_ft_sent = ""
+        for _s_ft in analysis.slices:
+            if _s_ft.raw_order < 0:
+                continue
+            for _sent_ft in re.split(r"(?<=[.!?])\s+|\n+", _s_ft.content):
+                if re.search(
+                    r"\bfree\s+tier\s+(?:provides|includes|allows|gives)\s+1\s*(?:million|m|000,000)\s+requests?\s*(?:per\s+month)?\b",
+                    _sent_ft,
+                    re.I,
+                ):
+                    num_ft_sent = _sent_ft.strip()[:240]
+                    break
+            if num_ft_sent:
+                break
+        if num_ft_sent:
+            _f_ft = analysis.slices[ordered_idx[0]]
+            _comb_ft = f"{_f_ft.content}\n{num_ft_sent}"
+            if estimate_tokens(_comb_ft) <= 420:
+                _comb_ft_id = _make_slice_id(analysis.final_url, _f_ft.kind, "pricing-numeric-free-tier", _comb_ft, 0)
+                if not any(s.slice_id == _comb_ft_id for s in analysis.slices):
+                    _comb_ft_sl = PageSlice(
+                        slice_id=_comb_ft_id,
+                        kind=_f_ft.kind,
+                        title=clip_chars(f"{_f_ft.title} (+ free-tier figure)", 110),
+                        content=_comb_ft,
+                        tokens=estimate_tokens(_comb_ft),
+                        heading=_f_ft.heading,
+                        provenance=_f_ft.provenance,
+                        date=_f_ft.date,
+                        raw_order=-5,
+                    )
+                    merged_child_ids.add(_f_ft.slice_id)
+                    analysis.slices.insert(0, _comb_ft_sl)
+                    cache.store_slice(req.url, acct_key, _comb_ft_sl)
+                    if page and page.final_url != req.url:
+                        cache.store_slice(page.final_url, acct_key, _comb_ft_sl)
+                    ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
+    # Security/config optionality confirmation: when outline[0] discusses a customer managed key without
+    # explicitly stating "optional", append the page's concise "(Optional) ..." bullet/sentence.
+    if (
+        ordered_idx
+        and role
+        and re.search(r"\b(?:security|infosec|appsec)\b", role, re.I)
+        and re.search(r"\bcustomer\s+managed\s+key\b", analysis.slices[ordered_idx[0]].content, re.I)
+        and not re.search(r"\boption(?:al|ally)\b", analysis.slices[ordered_idx[0]].content, re.I)
+    ):
+        opt_sent = ""
+        for _s_opt in analysis.slices:
+            if _s_opt.raw_order < 0:
+                continue
+            _m_opt = re.search(
+                r"(\(?\s*optional\s*\)?[^.\n]{0,140}\bcustomer\s+managed\s+key\b[^.\n]{0,80}\.?)",
+                _s_opt.content,
+                re.I,
+            )
+            if _m_opt:
+                opt_sent = _m_opt.group(1).strip()
+                break
+        if opt_sent:
+            _f_opt = analysis.slices[ordered_idx[0]]
+            _comb_opt = f"{_f_opt.content}\n{opt_sent}"
+            if estimate_tokens(_comb_opt) <= 320:
+                _comb_opt_id = _make_slice_id(analysis.final_url, _f_opt.kind, "security-optional-cmk", _comb_opt, 0)
+                if not any(s.slice_id == _comb_opt_id for s in analysis.slices):
+                    _comb_opt_sl = PageSlice(
+                        slice_id=_comb_opt_id,
+                        kind=_f_opt.kind,
+                        title=clip_chars(f"{_f_opt.title} (+ optionality)", 110),
+                        content=_comb_opt,
+                        tokens=estimate_tokens(_comb_opt),
+                        heading=_f_opt.heading,
+                        provenance=_f_opt.provenance,
+                        date=_f_opt.date,
+                        raw_order=-5,
+                    )
+                    merged_child_ids.add(_f_opt.slice_id)
+                    analysis.slices.insert(0, _comb_opt_sl)
+                    cache.store_slice(req.url, acct_key, _comb_opt_sl)
+                    if page and page.final_url != req.url:
+                        cache.store_slice(page.final_url, acct_key, _comb_opt_sl)
+                    ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
     # Engineering limits pairing: when outline[0] is a compact CPU-time table lacking memory, merge the Memory table!
     if ordered_idx and role and re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", role, re.I):
         f_eng = analysis.slices[ordered_idx[0]]
