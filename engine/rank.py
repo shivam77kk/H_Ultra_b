@@ -240,7 +240,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|/video/|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref|worldatlas|geneastar|cloudconsole|icytales|foxbusiness|prabook|humansofhistory|slideshare|paristopten|thefamouspeople|historydata|archania)\.|^https?://(?:www\.)?wuli\.wiki(?:/|$)|^https?://tip\.golang\.org/|^https?://adjkjc\.github\.io/|^https?://[^/]*\.vercel\.app/|^https?://(?:www\.)?linkedin\.com/pulse/|^https?://(?:www\.)?threads\.com/|^https?://(?:www\.)?[a-z0-9\-]*tickets[a-z0-9\-]*\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench|/nomination/archive/|/inductees/|/\d+-fun-fact|science\.nasa\.gov/resource/)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref|worldatlas|geneastar|cloudconsole|icytales|foxbusiness|prabook|humansofhistory|slideshare|paristopten|thefamouspeople|historydata|archania|earthsky|thoughtco)\.|^https?://(?:www\.)?wuli\.wiki(?:/|$)|^https?://tip\.golang\.org/|^https?://adjkjc\.github\.io/|^https?://[^/]*\.vercel\.app/|^https?://(?:www\.)?linkedin\.com/pulse/|^https?://(?:www\.)?threads\.com/|^https?://(?:www\.)?[a-z0-9\-]*tickets[a-z0-9\-]*\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench|/nomination/archive/|/inductees/|/\d+-fun-fact|science\.nasa\.gov/resource/|wikipedia\.org/wiki/portal:|wikipedia\.org/w/index\.php\?[^#]*oldid=)", u):
                 return True
             if "official" in q_low_d and "/draft/" in u:
                 return True
@@ -775,8 +775,22 @@ class HybridRanker:
                     src_adj -= 3.20
                 if re.search(r"(?:parametric-architecture\.com|humansofhistory\.com|extime\.com)", url_l):
                     src_adj -= 2.80
-                if re.search(r"(?:worldatlas\.com|/rivers/|wikipedia\.org/wiki/[^/]*_river$)", url_l) and re.search(r"\b(?:explorer|birth|born|biography)\b", q_low_d):
-                    src_adj -= 4.50
+                if re.search(r"(?:worldatlas\.com|/rivers/|wikipedia\.org/wiki/[^/]*_river$|wikipedia\.org/wiki/[^/]*_university$)", url_l) and re.search(r"\b(?:explorer|birth|born|biography)\b", q_low_d):
+                    src_adj -= 6.00
+                if re.search(r"wikipedia\.org/wiki/[^/]*(?:pyramid|tower|bridge|museum|palace|observatory|statue|cathedral)", url_l) and not has_bio_date:
+                    src_adj -= 5.00
+                # Prefer canonical Wikipedia slug when duplicate redirect alias shares the exact same page title
+                if "en.wikipedia.org/wiki/" in url_l:
+                    slug_w = re.sub(r"[^a-z0-9]+", " ", url_l.split("/wiki/", 1)[1]).strip()
+                    title_core = re.sub(r"\s*[-–|]\s*wikipedia.*$", "", str(d.get("title", "")).lower()).strip()
+                    title_norm = re.sub(r"[^a-z0-9]+", " ", title_core).strip()
+                    if title_norm and slug_w and slug_w != title_norm:
+                        if any(
+                            "en.wikipedia.org/wiki/" in str(d0.get("url", "")).lower()
+                            and re.sub(r"[^a-z0-9]+", " ", str(d0.get("url", "")).lower().split("/wiki/", 1)[1]).strip() == title_norm
+                            for d0 in docs
+                        ):
+                            src_adj -= 4.00
                 m_city_b = re.search(r"\b([a-z]{3,18})[- ]born\b|\bborn\s+(?:in|at)\s+([a-z]{3,18})\b", q_low_d)
                 if m_city_b:
                     want_city = (m_city_b.group(1) or m_city_b.group(2)).lower()
@@ -798,11 +812,22 @@ class HybridRanker:
                 if re.search(r"\bnamed\s+(?:for|after)\s+[A-Z][a-z]+", f"{d.get('title','')} {d.get('text','')}"):
                     src_adj += 4.00
                     if "en.wikipedia.org/wiki/" in url_l:
-                        src_adj += 2.80
+                        src_adj += 3.20
                 if url_l.startswith("http://") and not re.search(r"\.(?:gov|edu|org)(?:/|$)", url_l):
                     src_adj -= 2.40
-                elif "toureiffel.paris" in url_l and "eiffel" not in t_low:
-                    src_adj -= 1.80
+                if "en.wikipedia.org/wiki/" not in url_l and not re.search(r"\.(?:gov|edu)(?:/|$)", url_l):
+                    if any("en.wikipedia.org/wiki/" in str(d0.get("url", "")).lower() for d0 in docs):
+                        src_adj -= 1.20
+            # On "later ... prize <topic> year" queries, strongly require docs mentioning the later-prize topic terms!
+            m_later_p = re.search(r"\blater\s+(?:[a-z]+\s+){0,2}prize\s+(.{3,40}?)\s+year\b", q_low_d)
+            if m_later_p:
+                topic_toks = [t for t in tokenize_bm25(m_later_p.group(1)) if len(t) >= 3]
+                if topic_toks:
+                    hit_tt = sum(1 for t in topic_toks if t in t_low)
+                    if hit_tt == len(topic_toks):
+                        src_adj += 4.50
+                    elif hit_tt == 0:
+                        src_adj -= 4.00
             if re.search(r"\bdedication\s+year\b|\bdedicated\b", q_low_d):
                 if re.search(r"\bdedicated\b", t_low):
                     src_adj += 2.60
@@ -1255,9 +1280,18 @@ class HybridRanker:
                 base -= 4.00
             if sl.tokens < 12 and re.fullmatch(r"[\d\s().\-+]+", sl.content.strip()):
                 base -= 5.00
+            # On prize-year / second-award queries, require award noun CLOSE to an explicit 4-digit year
+            if re.search(r"\bprize\b", q_low) and re.search(r"\byear\b", q_low) and not re.search(r"\b(?:birth|born)\b", q_low):
+                if re.search(r"(?:\b(?:nobel\s+prize|awarded|won)\b.{0,55}\b(?:19|20)\d{2}\b|\b(?:19|20)\d{2}\b.{0,28}\b(?:nobel\s+)?prize\b|\bagain\s+in\s+(?:19|20)\d{2}\b)", sl.content, re.I):
+                    base += 5.20
+                else:
+                    base -= 3.00
             if re.search(r"\b(?:namesake|named\s+(?:for|after)|origin\s+of\s+name|original\s+designer|father\s+of|architect)\b", q_low):
-                if sl.kind == "section" and re.search(r"\b(?:uses|economy|ecology|hydrology|fisheries|wildlife|tourism)\b", f"{sl.title} {sl.heading}".lower()) and not re.search(r"\bnamed\s+(?:for|after)\b", sl.content, re.I):
-                    base -= 4.50
+                _hl_ns = f"{sl.title} {sl.heading}".lower()
+                if sl.kind == "section" and re.search(r"\b(?:uses|economy|ecology|hydrology|fisheries|wildlife|tourism)\b", _hl_ns):
+                    base -= 8.00
+                if sl.kind == "section" and re.search(r"(?:^|>|\b)(?:naming|etymology|origin\s+of\s+(?:the\s+)?name|namesake)\b", _hl_ns):
+                    base += 10.00
                 if sl.kind == "section" and re.search(r"\b(?:named\s+(?:for|after)\s+[A-Z]|designed\s+by\s+[A-Z]|original\s+designer|in\s+honou?r\s+of\s+[A-Z])\b", sl.content):
                     base += 8.00
                 elif sl.kind == "section" and re.search(r"\b(?:named\s+(?:for|after)|designed\s+by|architect|father\s+of)\b", sl.content, re.I):

@@ -463,11 +463,14 @@ async def _run_find_pipeline(
 
     def _add_hits(new_hits: list[SearchHit]) -> None:
         for h in new_hits:
-            # Canonicalize legacy golang.org mirror -> go.dev and strip #fragments on release index pages
+            # Canonicalize legacy golang.org mirror -> go.dev and Wikipedia ?title=X -> /wiki/X
             raw_u = h.url
             if "golang.org/doc/devel/release" in raw_u.lower() or "go.dev/doc/devel/release" in raw_u.lower():
                 raw_u = re.sub(r"^https?://golang\.org/", "https://go.dev/", raw_u, flags=re.I).split("#", 1)[0]
                 h.url = raw_u
+            m_wt = re.match(r"^(https?://en\.wikipedia\.org)/\?title=([^&#]+)$", raw_u, re.I)
+            if m_wt:
+                h.url = f"{m_wt.group(1)}/wiki/{m_wt.group(2)}"
             cu = canonicalize_url(h.url)
             if cu and cu not in seen_urls:
                 seen_urls.add(cu)
@@ -1030,7 +1033,7 @@ async def _run_find_pipeline(
         found_person = ""
         for d_ns in docs[:10]:
             m_np = re.search(
-                r"\bnamed\s+(?:after|for)\s+(?:the\s+(?:[a-z]+\s+){0,2})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
+                r"\b(?:named\s+(?:after|for)|designed\s+by\s+(?:his|her|their)\s+(?:father|mother|grandfather),?)\s+(?:the\s+(?:[a-z]+\s+){0,2})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
                 f"{d_ns.get('title','')} {d_ns.get('text','')}",
             )
             if m_np and m_np.group(1).lower() not in {"british columbia", "new york", "united states", "north america"}:
@@ -1045,8 +1048,31 @@ async def _run_find_pipeline(
         if found_person:
             m_rw = re.search(r"\b(explorer|architect|engineer|inventor|founder|scientist|astrophysicist|physicist|chemist)\b", req.query, re.I)
             rw_s = f" {m_rw.group(1).lower()}" if m_rw else ""
+            # Drop unrelated/wrong-first-name biography pages when namesake full name is known
+            fp_parts = [p.lower() for p in re.findall(r"[A-Za-z]{3,}", found_person)]
+            if len(fp_parts) >= 2:
+                fp_first5, fp_last = fp_parts[0][:5], fp_parts[-1]
+                has_exact_fp = any(
+                    fp_first5 in f"{d_c.get('url','')} {d_c.get('title','')}".lower()
+                    and fp_last in f"{d_c.get('url','')} {d_c.get('title','')}".lower()
+                    for d_c in docs
+                )
+                docs[:] = [
+                    d_fp for d_fp in docs
+                    if not (
+                        re.search(r"(?:wikipedia\.org/wiki/|/biography/)", str(d_fp.get("url", "")).lower())
+                        and re.search(r"(?:\bborn\b|\b1[5-9]\d{2}\s*[–\-])", str(d_fp.get("text", ""))[:220], re.I)
+                        and (
+                            (fp_last in f"{d_fp.get('url','')} {d_fp.get('title','')}".lower() and fp_first5 not in f"{d_fp.get('url','')} {d_fp.get('title','')} {d_fp.get('text','')[:220]}".lower())
+                            or (has_exact_fp and fp_last not in f"{d_fp.get('url','')} {d_fp.get('title','')} {d_fp.get('text','')[:220]}".lower())
+                        )
+                    )
+                ]
             ns_hits, _, _ = await fetcher.search_open_web(f"{found_person}{rw_s} born biography site:en.wikipedia.org", max_results=3, deadline_at=min(deadline_at - 2.0, time.monotonic() + 3.0))
             for nh in ns_hits:
+                m_wt2 = re.match(r"^(https?://en\.wikipedia\.org)/\?title=([^&#]+)$", nh.url, re.I)
+                if m_wt2:
+                    nh.url = f"{m_wt2.group(1)}/wiki/{m_wt2.group(2)}"
                 cu_nh = canonicalize_url(nh.url)
                 if cu_nh not in seen_urls:
                     seen_urls.add(cu_nh)
@@ -1147,6 +1173,10 @@ async def _run_find_pipeline(
                         want_gender = "male" if re.search(r"\b(?:male|husband|son-in-law)\b", q_low_nb) else ("female" if re.search(r"\b(?:woman|female|daughter|wife|mother)\b", q_low_nb) else "")
                         m_cb_nb = re.search(r"\b([a-z]{3,18})[- ]born\b|\bborn\s+(?:in|at)\s+([a-z]{3,18})\b", q_low_nb)
                         want_city_nb = (m_cb_nb.group(1) or m_cb_nb.group(2)).lower() if m_cb_nb else ""
+                        matched_any_city = False
+                        parsed_laurs = []
+                        wants_later_prize = bool(re.search(r"\b(?:later|second|another)\s+(?:[a-z]+\s+){0,2}prize\b", q_low_nb))
+                        _cat_rev_map = {"physics": "physics", "chemistry": "chemistry", "physiology or medicine": "medicine", "peace": "peace", "literature": "literature", "economic sciences": "economic-sciences"}
                         for lp in l_pages:
                             if isinstance(lp, BaseException) or lp.error or lp.status_code != 200 or not lp.body_text:
                                 continue
@@ -1188,21 +1218,45 @@ async def _run_find_pipeline(
                                     best_sc = sc
                                     best_sl = sl_cand
                             slug_match = best_sl or last_t
+                            # General multi-time laureate discovery (e.g. Bardeen 1956 -> 1972, Curie 1903 -> 1911)
+                            if wants_later_prize and slug_match:
+                                prizes_arr = li.get("nobelPrizes") or []
+                                if isinstance(prizes_arr, list) and len(prizes_arr) >= 2:
+                                    for pr_item in prizes_arr:
+                                        p_yr = str(pr_item.get("awardYear") or "")
+                                        p_cat_en = str((pr_item.get("category") or {}).get("en") or "").lower()
+                                        p_mot = str((pr_item.get("motivation") or {}).get("en") or "").lower()
+                                        p_cat_slug = _cat_rev_map.get(p_cat_en, "")
+                                        if p_yr and p_yr != yr_pk and p_cat_slug and int(p_yr) > int(yr_pk):
+                                            mot_toks = [t for t in tokenize_bm25(p_mot) if len(t) >= 5]
+                                            if not mot_toks or any(t in q_low_nb for t in mot_toks):
+                                                lp_facts_u = f"https://www.nobelprize.org/prizes/{p_cat_slug}/{p_yr}/{slug_match}/facts/"
+                                                cu_lp = canonicalize_url(lp_facts_u)
+                                                if cu_lp not in seen_urls:
+                                                    seen_urls.add(cu_lp)
+                                                    d_lp = _hit_to_doc(SearchHit(url=lp_facts_u, title=f"{name_l} — Nobel Prize {p_yr} Facts", snippet=f"{name_l} Nobel Prize in {p_cat_en} {p_yr} Born: {b_date}, {b_loc} Motivation: {p_mot}", date=f"{p_yr}-12-10", source="nobel_api_multi"))
+                                                    d_lp["nobel_api_match"] = True
+                                                    docs.insert(0, d_lp)
+                                                    matched_any_city = True
                             is_match = False
                             if want_gender and gen_l == want_gender:
                                 is_match = True
-                            if want_city_nb and want_city_nb in b_loc.lower():
+                            if want_city_nb and (want_city_nb in b_loc.lower() or (want_city_nb[:4] in b_country.lower() and len(want_city_nb) >= 5)):
                                 is_match = True
                             if not want_city_nb and b_city and b_city.lower() in q_low_nb:
                                 is_match = True
+                            if is_match:
+                                matched_any_city = True
+                            parsed_laurs.append((name_l, gen_l, b_date, b_loc, slug_match, is_match))
+                        for name_l, gen_l, b_date, b_loc, slug_match, is_match in parsed_laurs:
                             for d_tag in docs:
                                 u_tag = str(d_tag.get("url", "")).lower()
                                 if f"/{yr_pk}/" in u_tag and slug_match and f"/{slug_match}/" in u_tag:
-                                    if want_gender or want_city_nb or (b_city and b_city.lower() in q_low_nb):
+                                    if matched_any_city and not wants_later_prize:
                                         d_tag["nobel_api_match"] = True if is_match else False
                                     if b_date:
                                         d_tag["text"] = f"{d_tag.get('text', '')} Born: {b_date}, {b_loc} ({gen_l})".strip()
-                            if is_match and slug_match and not any(f"/{yr_pk}/{slug_match}/facts" in str(d_e.get("url", "")).lower() for d_e in docs):
+                            if is_match and not wants_later_prize and slug_match and not any(f"/{yr_pk}/{slug_match}/facts" in str(d_e.get("url", "")).lower() for d_e in docs):
                                 facts_u = f"https://www.nobelprize.org/prizes/{cat_full}/{yr_pk}/{slug_match}/facts/"
                                 chk_f = await fetcher.fetch(facts_u, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.0))
                                 if not chk_f.error and chk_f.status_code == 200:
@@ -1245,16 +1299,24 @@ async def _run_find_pipeline(
             kept_docs, kept_scores, sub_qs, max_results=max(settings.default_find_results, min(6, len(sub_qs) + 2))
         )
         final_ranked = []
+        seen_mh_urls: set[str] = set()
         for pos in chosen_pos:
             rc = ranked[pos]
+            cu_mh = canonicalize_url(docs[rc.index]["url"])
+            if cu_mh in seen_mh_urls:
+                continue
+            seen_mh_urls.add(cu_mh)
             if pos in labels:
                 rc.why = clip_chars(f"{labels[pos]}; {rc.why}", settings.max_why_chars)
             final_ranked.append(rc)
     else:
-        # Tighter token footprint for simple single-fact queries (limit=1 on Wikipedia medal tables & census tables; keep 3 elsewhere!)
+        # Tighter token footprint for simple single-fact queries (limit=1 on Wikipedia medal/census tables & exact Nobel API matches!)
         if not req.role and not multi and ranked:
             top_u = docs[ranked[0].index]["url"].lower()
+            exact_nobel_n = sum(1 for rc in ranked if docs[rc.index].get("nobel_api_match") is True and "/facts/" in docs[rc.index]["url"].lower())
             if re.search(r"en\.wikipedia\.org/wiki/\d{4}_(?:.*medal_table|[a-z]+_census)", top_u):
+                limit = 1
+            elif docs[ranked[0].index].get("nobel_api_match") is True and exact_nobel_n >= 1 and "/facts/" in top_u:
                 limit = 1
             elif len(ranked) >= 3:
                 limit = 3
