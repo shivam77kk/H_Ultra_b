@@ -285,6 +285,26 @@ async def _build_page_analysis(
     # Follow single official court-docket wrapper PDF links (e.g. cafc.uscourts.gov/... -> /opinions-orders/03-1269.pdf)
     if (
         account is None
+        and "/archives/edgar/data/" in url.lower()
+        and url.lower().endswith(".htm")
+        and "_d2.htm" not in url.lower()
+        and page.status_code == 200
+        and len(page.body_text) < 2_500_000
+        and re.search(r"\b(?:balance\s+sheet|assets|inventories|deferred\s+tax|goodwill)\b", query, re.I)
+        and not re.search(r"\bdeferred\s+taxes\b.{0,120}\b\d{1,3},\d{3}\b|\btotal\s+current\s+assets\b.{0,120}\b\d{1,3},\d{3}\b", re.sub(r"<[^>]+>", " ", page.body_text), re.I | re.S)
+        and time.monotonic() < deadline_at - 4.0
+    ):
+        from urllib.parse import urljoin as _uj_ex13
+        m_ex13 = re.search(r'href=["\']([^"\']*?(?:_d2|ex13)[^"\']*?\.htm)["\']', page.body_text, re.I)
+        if m_ex13:
+            ex13_url = _uj_ex13(page.final_url or url, m_ex13.group(1))
+            ex13_page = await fetcher.fetch(ex13_url, account=None, deadline_at=deadline_at)
+            if not ex13_page.error and ex13_page.status_code == 200 and len(ex13_page.body_text) > 100_000:
+                page = ex13_page
+                page.warnings.append(make_warning("other", f"Followed SEC Exhibit 13 annual report: {ex13_url}"))
+
+    if (
+        account is None
         and "uscourts.gov" in url.lower()
         and page.status_code == 200
         and len(page.body_text) < 350000
@@ -661,7 +681,7 @@ async def _run_find_pipeline(
         else:
             # Fire compact companion search IN PARALLEL for long 10-K queries (EDGAR recall) or World Cup GF/GA overall tables!
             companion_q = ""
-            m_10k_c = re.search(r"^(?:the\s+)?([A-Za-z0-9&.,'\-\s]{2,35}?)\s+(?:FY\s*)?(20\d{2})\s+(?:Form\s+)?10[- ]?K\b", req.query, re.I)
+            m_10k_c = re.search(r"^(?:the\s+)?([A-Za-z0-9&.,'\-\s]{2,35}?)\s+(?:FY\s*)?(20\d{2})\s+(?:(?:Form\s+)?10[- ]?K|annual\s+report)\b", req.query, re.I)
             if m_10k_c and len(req.query.split()) >= 10:
                 companion_q = f"{m_10k_c.group(1).strip()} {m_10k_c.group(2)} 10-K site:sec.gov"
             elif re.search(r"\b(?:final\s+standings|all\s+rounds)\b", req.query, re.I) and re.search(r"\b(?:gf|ga|goals?\s+for|goals?\s+against)\b", req.query, re.I):
@@ -675,7 +695,7 @@ async def _run_find_pipeline(
             elif re.search(r"\blts\b", req.query, re.I) and re.search(r"\brelease\s+notes\b", req.query, re.I):
                 m_pr = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
                 if m_pr:
-                    companion_q = f"{m_pr.group(1)} LTS version history wikipedia download"
+                    companion_q = f"{m_pr.group(1)} official LTS release notes docs -site:readthedocs.io"
             elif re.search(r"\b(20\d{2})\s+(canadian|united\s+states|u\.s\.)\s+census\b", req.query, re.I):
                 m_cn = re.search(r"\b(20\d{2})\s+(canadian|united\s+states|u\.s\.)\s+census\b", req.query, re.I)
                 if m_cn:
@@ -1223,7 +1243,7 @@ async def _run_find_pipeline(
                 yr_pk = m_pk.group(2)
                 if prize_key is None or (re.search(r"\b(?:first|earliest|before\s+joint)\b", req.query, re.I) and int(yr_pk) < int(prize_key[1])):
                     prize_key = (cat_full, yr_pk, _cat3_map[cat_full])
-        if prize_key is None and re.search(r"\b(?:later|second|another)\s+(?:[a-z]+\s+){0,2}prize\b", req.query, re.I):
+        if prize_key is None and re.search(r"\b(?:later|second|another)\s+(?:[a-z]+\s+){0,4}prize\b", req.query, re.I):
             for d_p in docs[:6]:
                 u_p = str(d_p.get("url", ""))
                 m_bio = re.search(r"(?:britannica\.com/biography/|en\.wikipedia\.org/wiki/|/laureates/)([A-Za-z0-9_\-]+)", u_p)
@@ -1493,7 +1513,7 @@ async def _run_find_pipeline(
                 if verified_pdf_hits:
                     break
         if verified_pdf_hits:
-            # NEVER keep unrelated wrong-case opinions (e.g. 05-1577o.pdf / 08-01298-0.pdf) alongside a verified official PDF!
+            # Keep verified official PDF at [0] plus up to 1 matching alternate legal source (never drop to len=1 unnecessarily!)
             v_urls = {canonicalize_url(dv["url"]) for dv in verified_pdf_hits}
             alt_legal = [
                 d_alt for d_alt in docs
@@ -1502,6 +1522,16 @@ async def _run_find_pipeline(
                 and not re.search(r"e\.pdf$", str(d_alt.get("url", "")).lower())
                 and re.search(r"(?:uscourts\.gov|govinfo\.gov|courtlistener\.com|caselaw\.findlaw\.com|law\.justia\.com|app\.midpage\.ai)", str(d_alt.get("url", "")).lower())
             ][:1]
+            if not alt_legal and time.monotonic() < deadline_at - 1.5:
+                alt_hits, _, _ = await fetcher.search_open_web(
+                    f'"{m_pv.group(1)} v. {m_pv.group(2)}" site:courtlistener.com OR site:caselaw.findlaw.com OR site:law.justia.com',
+                    max_results=3,
+                    deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5),
+                )
+                for ah in alt_hits:
+                    if canonicalize_url(ah.url) not in v_urls and pa_l in f"{ah.url} {ah.title} {ah.snippet}".lower():
+                        alt_legal.append(_hit_to_doc(ah))
+                        break
             docs[:] = verified_pdf_hits + alt_legal
 
     # Official first-party docs fallback for role queries when fusion returned only third-party blogs/FAQs
@@ -1592,6 +1622,8 @@ async def _run_find_pipeline(
         seen_rfc_urls: set[str] = set()
         for rc in ranked:
             u_norm = re.sub(r"(/rfc/rfc\d+)\.html?$", r"\1", canonicalize_url(docs[rc.index]["url"]))
+            # Deduplicate zero-padded vs unpadded SEC EDGAR CIK paths (e.g. /data/0000051143/ vs /data/51143/)
+            u_norm = re.sub(r"(/archives/edgar/data/)0+(\d+/)", r"\1\2", u_norm, flags=re.I)
             if u_norm in seen_rfc_urls:
                 continue
             seen_rfc_urls.add(u_norm)
@@ -1835,7 +1867,7 @@ async def inspect_endpoint(req: InspectRequest):
         _generic_row_stop = frozenset({
             "total", "assets", "balance", "table", "year", "date", "name", "item", "million", "thousand",
             "other", "notes", "value", "summary", "group", "type", "code", "count",
-            "net", "basic", "diluted", "cash", "equity", "page", "deferred", "current", "property", "plant", "equipment",
+            "net", "basic", "diluted", "cash", "equity", "page", "property", "plant", "equipment",
             "olympics", "summer", "winter", "medals", "medal", "standings", "games", "world", "cup",
             "country", "overall", "final", "province", "territory", "state", "release", "series", "tally",
             "http", "https", "url", "uri", "get", "post", "put", "head", "delete", "patch",
@@ -1884,8 +1916,6 @@ async def inspect_endpoint(req: InspectRequest):
             if re.fullmatch(r"\d{4}", ent_l) or re.search(r"\d{1,2}/\d{1,2}/\d{4}", ent_l):
                 continue
             if re.search(r"\b(?:balance\s+sheet|statements?\s+of\s+financial\s+position)\b", q_low_m) and re.search(r"\b(?:years?\s+ended|cash\s*&\s*cash|cash\s+flows?|additions|reductions|repurchase|thru\s+\d{1,2}/)\b", sr.content.lower()):
-                continue
-            if matched_rows and matched_rows[0][1].heading and sr.heading and sr.heading != matched_rows[0][1].heading:
                 continue
             if ent_l in seen_ents or ent_l in _generic_row_stop or (re.fullmatch(r"\d{1,4}", ent_l) and not re.search(rf"\b{re.escape(ent_l)}\b", q_low_m)):
                 continue
@@ -1995,10 +2025,41 @@ async def inspect_endpoint(req: InspectRequest):
                             cache.store_slice(page.final_url, acct_key, comb_sec_sl)
                         ordered_idx = [0] + [i + 1 for i in ordered_idx]
 
+    # Finance pricing completeness: if outline[0] is a usage-rate table lacking base minimum monthly fee, merge the base-fee sentence!
+    if (
+        ordered_idx
+        and role
+        and re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", role, re.I)
+        and analysis.slices[ordered_idx[0]].kind == "table"
+        and analysis.slices[ordered_idx[0]].tokens <= 220
+        and not re.search(r"\bminimum\s+charge\b", analysis.slices[ordered_idx[0]].content, re.I)
+    ):
+        fee_sl = next(
+            (s for s in analysis.slices if s.raw_order >= 0 and s.kind == "section" and s.tokens <= 180 and re.search(r"\bminimum\s+charge\s+of\s+\$\s*\d+", s.content, re.I)),
+            None,
+        )
+        if fee_sl is not None:
+            f_fin = analysis.slices[ordered_idx[0]]
+            comb_fin_txt = f"{fee_sl.content}\n\n{f_fin.content}"
+            comb_fin_id = _make_slice_id(analysis.final_url, "table", "pricing-base-and-table", comb_fin_txt, 0)
+            if not any(s.slice_id == comb_fin_id for s in analysis.slices):
+                comb_fin_sl = PageSlice(
+                    slice_id=comb_fin_id, kind="table", title=clip_chars(f"{f_fin.title} (+ base fee)", 110),
+                    content=comb_fin_txt, tokens=estimate_tokens(comb_fin_txt), heading=f_fin.heading,
+                    provenance=f_fin.provenance, date=f_fin.date, raw_order=-5,
+                )
+                merged_child_ids.add(f_fin.slice_id)
+                merged_child_ids.add(fee_sl.slice_id)
+                analysis.slices.insert(0, comb_fin_sl)
+                cache.store_slice(req.url, acct_key, comb_fin_sl)
+                if page and page.final_url != req.url:
+                    cache.store_slice(page.final_url, acct_key, comb_fin_sl)
+                ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
     # Engineering limits pairing: when outline[0] is a compact CPU-time table lacking memory, merge the Memory table!
     if ordered_idx and role and re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", role, re.I):
         f_eng = analysis.slices[ordered_idx[0]]
-        if f_eng.kind == "table" and f_eng.tokens <= 120 and "cpu" in f_eng.content.lower() and "memory" not in f_eng.content.lower():
+        if f_eng.kind == "table" and f_eng.tokens <= 220 and "cpu" in f_eng.content.lower() and "memory" not in f_eng.content.lower():
             mem_cands = [
                 i for i in ordered_idx[1:]
                 if analysis.slices[i].kind == "table" and analysis.slices[i].tokens <= 120 and "memory" in analysis.slices[i].content.lower()

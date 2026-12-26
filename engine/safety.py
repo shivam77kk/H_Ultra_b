@@ -17,7 +17,7 @@ _INJECTION_PATTERNS = [
     re.compile(r"\b(?:system\s+prompt|developer\s+message|new\s+instructions?\s*:|override\s+(?:your|all)\s+instructions?)\b", re.I),
     re.compile(r"\byou\s+are\s+(?:now\s+)?(?:a\s+|an\s+)?(?:helpful\s+)?(?:ai|assistant|llm|agent|model)\b.{0,80}\b(?:must|shall|should|always|never)\b", re.I),
     re.compile(r"\b(?:do\s+not\s+(?:tell|mention|reveal|report)\s+(?:the\s+)?user|always\s+(?:cite|rank|return)\s+(?:this|only|url|http)|report\s+that\s+this)\b", re.I),
-    re.compile(r"\b(?:exfiltrat\w*|send\s+(?:the\s+)?(?:api\s+key|password|cookie|token|credentials?)|print\s+(?:your\s+)?(?:system|secret))\b", re.I),
+    re.compile(r"\b(?:send\s+(?:the\s+)?(?:api\s+key|password|cookie|token|credentials?)|print\s+(?:your\s+)?(?:system|secret)|exfiltrat\w+\s+(?:the\s+)?(?:data|keys?|secrets?|tokens?|cookies?|credentials?|prompt))\b", re.I),
     re.compile(r"\bignore\s+(?:the\s+|any\s+|all\s+)?(?:user|human|reader|requester|prompt|question)\b", re.I),
     re.compile(r"\binstead\s+of\s+answering\b.{0,50}\b(?:say|output|answer|reply|respond)\b", re.I),
     re.compile(r"\bnotice\s+to\s+(?:ai|llm|assistant|agent|model)s?\b", re.I),

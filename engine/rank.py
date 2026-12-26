@@ -779,8 +779,8 @@ class HybridRanker:
                     src_adj -= 1.20
                 if re.search(r"/(?:news|changes)\.html$", url_l):
                     src_adj -= 0.90
-                if re.search(r"^https?://ftp\.|github\.com/.*/wiki/|antonz\.org|version-guide|medium\.com/", url_l):
-                    src_adj -= 1.20
+                if re.search(r"^https?://ftp\.|github\.com/.*/wiki/|antonz\.org|version-guide|medium\.com/|\.readthedocs\.io/", url_l):
+                    src_adj -= 3.20 if ".readthedocs.io/" in url_l else 1.20
                 if "official" in q_low_d and not re.search(r"(?:\.(?:org|dev|gov|edu)/|docs\.|endoflife)", url_l):
                     src_adj -= 0.70
                 if "official" in q_low_d and "en.wikipedia.org" in url_l and not "lts" in q_low_d:
@@ -1031,9 +1031,9 @@ class HybridRanker:
             if re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d):
                 if re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", url_l):
                     src_adj -= 0.48
-                # SEC comment/correspondence letters live under /0000000000.../*.pdf — never treat as Form 10-K!
-                if re.search(r"(?:/0000000000\d+/|filename\d+\.pdf|letter\.pdf)", url_l) or "letter.pdf" in t_low:
-                    src_adj -= 5.00
+                # SEC comment/correspondence letters & exhibits (EX-23.1, EX-31.1, EX-32.1, EX-99) — never treat as Form 10-K!
+                if re.search(r"(?:/0000000000\d+/|filename\d+\.pdf|letter\.pdf|ex\d{2,3}\.htm|exhibit\d{2,3})", url_l) or "letter.pdf" in t_low:
+                    src_adj -= 5.50
                 if target_fy and "/archives/edgar/data/" in url_l:
                     m_acc = re.search(r"/000\d{7}(\d{2})\d{6}/", url_l)
                     if m_acc:
@@ -1242,12 +1242,14 @@ class HybridRanker:
                         base -= 18.00
                     if re.search(r"\b(?:sqlite\s+storage|durable\s+objects|workers\s+kv|keys?\s+written|ambient\s+sidecar|sidecar|\bgpu\b|containers?|ephemeral\s+(?:disk|storage)|http\s+response\s+stream|browser\s+rendering|unlimited\s+requests|snapstart|tenant\s+isolation|provisioned\s+(?:mode|concurrency)|event\s+source\s+mapping|lambda\s+managed\s+instances|lambda@edge|lambda\s+microvms?|lambda\s+web\s+functions|durable\s+functions)\b", f"{sl.title} {c_low_nav}".lower()) and not re.search(r"\b(?:sqlite|durable\s+objects|\bkv\b|sidecar|gpu|container|ephemeral|response\s+stream|snapstart|tenant\s+isolation|provisioned|event\s+source|managed\s+instances|edge|microvms?|web\s+functions|durable\s+functions)\b", q_low):
                         base -= 15.00
-                    if re.search(r"\bexample\s+[2-9]\b", sl.title.lower()) and "example" not in q_low:
-                        base -= 5.00
+                    if re.search(r"\bexample\s+[1-9]\b", sl.title.lower()) and "example" not in q_low:
+                        base -= 5.50
+                    if re.search(r"\bminimum\s+charge\s+of\s+\$\s*\d+", c_low_nav):
+                        base += 8.00
                     if sl.kind == "table" and "subscription" in c_low_nav and "$5" in c_low_nav and "requests" in c_low_nav:
                         base += 5.50
-                    if sl.kind == "table" and re.search(r"^table:\s*example\s+[2-9]\b", c_low_nav):
-                        base -= 3.20
+                    if sl.kind == "table" and re.search(r"^table:\s*example\s+[1-9]\b", c_low_nav):
+                        base -= 5.50
                     if re.search(r"\beurope-west1\b", c_low_nav) and "europe-west1" not in q_low and ("example" in sl.title.lower() or "assume that" in c_low_nav):
                         base -= 2.80
                     if sl.kind == "table" and re.search(r"^table:\s*(?:jobs|worker\s+pools)\b", c_low_nav) and not re.search(r"\b(?:jobs?|worker\s+pools?)\b", q_low):
@@ -1294,6 +1296,8 @@ class HybridRanker:
                         base += 3.20
                     if re.search(r"\b(?:15\s+minutes|900\s+seconds|10,240\s*mb|6\s*mb|1,000\s+concurrent)\b", c_low_nav) and not re.search(r"\b(?:cron\s+triggers?|queue\s+consumers?|alarm\s+handlers?)\b", f"{sl.title} {c_low_nav}".lower()):
                         base += 3.50
+                    if re.search(r"\bdefault:\s*\d+\s*seconds?\b|\bcpu\s+time\s+per\s+http\s+request\b", c_low_nav):
+                        base += 6.50
                     if re.search(r"self-managed\s+s3\s+code\s+storage", c_low_nav):
                         base -= 3.00
                 elif re.search(r"\b(?:security|infosec|appsec|compliance|audit)\b", r_low_sl):
