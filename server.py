@@ -1734,6 +1734,46 @@ async def _run_find_pipeline(
                 if u_ca not in seen_cp:
                     seen_cp.add(u_ca)
                     cand_list_dk.append((dk, u_ca))
+        # Run fast Harvard Caselaw Access Project (static.case.law) structured JSON lookup FIRST
+        # so slow docket/govinfo searches never starve it past deadline_at!
+        cap_hits: list[dict[str, Any]] = []
+        m_cap_cit = re.search(r"\b(\d{1,4})\s+(F\.(?:2d|3d))\s+(\d{1,4})\b", req.query, re.I)
+        if m_cap_cit and time.monotonic() < deadline_at - 1.0:
+            import json as _j_cap
+            _cap_rep = "f3d" if "3d" in m_cap_cit.group(2).lower() else "f2d"
+            _cap_vol = m_cap_cit.group(1)
+            _cap_pg = f"{int(m_cap_cit.group(3)):04d}"
+            for _cap_idx in ("01", "02"):
+                if time.monotonic() >= deadline_at - 0.8:
+                    break
+                _cap_url = f"https://static.case.law/{_cap_rep}/{_cap_vol}/cases/{_cap_pg}-{_cap_idx}.json"
+                _pg_cap = await fetcher.fetch(_cap_url, account=None, deadline_at=min(deadline_at - 0.6, time.monotonic() + 2.5))
+                if _pg_cap.error or _pg_cap.status_code != 200 or not _pg_cap.body_text:
+                    break
+                try:
+                    _obj_cap = _j_cap.loads(_pg_cap.body_text)
+                except Exception:  # noqa: BLE001
+                    break
+                if not isinstance(_obj_cap, dict):
+                    break
+                _nm_cap = f"{_obj_cap.get('name', '')} {_obj_cap.get('name_abbreviation', '')}".lower()
+                if pa_l in _nm_cap and pb_l in _nm_cap:
+                    _dd_cap = str(_obj_cap.get("decision_date") or "").strip()[:10]
+                    _dt_cap = _dd_cap if re.match(r"^\d{4}-\d{2}-\d{2}$", _dd_cap) else None
+                    _ttl_cap = str(_obj_cap.get("name_abbreviation") or _obj_cap.get("name") or f"{m_pv.group(1)} v. {m_pv.group(2)}")
+                    _d_cap = _hit_to_doc(
+                        SearchHit(
+                            url=_cap_url,
+                            title=f"{_ttl_cap} ({m_cap_cit.group(1)} {m_cap_cit.group(2)} {m_cap_cit.group(3)})",
+                            snippet=f"Official reporter opinion {_obj_cap.get('name') or _ttl_cap} decided {_dt_cap or ''}".strip(),
+                            date=_dt_cap,
+                            source="caselaw_access_project",
+                        )
+                    )
+                    _d_cap["docket_verified"] = True
+                    _d_cap["alt_legal_companion"] = True
+                    cap_hits.append(_d_cap)
+                    break
         if is_ca8 and time.monotonic() < deadline_at - 2.0:
             c8_hits, _, _ = await fetcher.search_open_web(
                 f"{m_pv.group(1)} {m_pv.group(2)} site:ecf.ca8.uscourts.gov",
@@ -1812,46 +1852,6 @@ async def _run_find_pipeline(
                         except Exception:  # noqa: BLE001
                             continue
                 if verified_pdf_hits:
-                    break
-        # General Harvard Caselaw Access Project (static.case.law) structured reporter JSON resolver
-        # (preserves exact decision_date and majority vs dissent opinion provenance for F.2d/F.3d citations!)
-        cap_hits: list[dict[str, Any]] = []
-        m_cap_cit = re.search(r"\b(\d{1,4})\s+(F\.(?:2d|3d))\s+(\d{1,4})\b", req.query, re.I)
-        if m_cap_cit and time.monotonic() < deadline_at - 1.0:
-            import json as _j_cap
-            _cap_rep = "f3d" if "3d" in m_cap_cit.group(2).lower() else "f2d"
-            _cap_vol = m_cap_cit.group(1)
-            _cap_pg = f"{int(m_cap_cit.group(3)):04d}"
-            for _cap_idx in ("01", "02"):
-                if time.monotonic() >= deadline_at - 0.8:
-                    break
-                _cap_url = f"https://static.case.law/{_cap_rep}/{_cap_vol}/cases/{_cap_pg}-{_cap_idx}.json"
-                _pg_cap = await fetcher.fetch(_cap_url, account=None, deadline_at=min(deadline_at - 0.6, time.monotonic() + 2.2))
-                if _pg_cap.error or _pg_cap.status_code != 200 or not _pg_cap.body_text:
-                    break
-                try:
-                    _obj_cap = _j_cap.loads(_pg_cap.body_text)
-                except Exception:  # noqa: BLE001
-                    break
-                if not isinstance(_obj_cap, dict):
-                    break
-                _nm_cap = f"{_obj_cap.get('name', '')} {_obj_cap.get('name_abbreviation', '')}".lower()
-                if pa_l in _nm_cap and pb_l in _nm_cap:
-                    _dd_cap = str(_obj_cap.get("decision_date") or "").strip()[:10]
-                    _dt_cap = _dd_cap if re.match(r"^\d{4}-\d{2}-\d{2}$", _dd_cap) else None
-                    _ttl_cap = str(_obj_cap.get("name_abbreviation") or _obj_cap.get("name") or f"{m_pv.group(1)} v. {m_pv.group(2)}")
-                    _d_cap = _hit_to_doc(
-                        SearchHit(
-                            url=_cap_url,
-                            title=f"{_ttl_cap} ({m_cap_cit.group(1)} {m_cap_cit.group(2)} {m_cap_cit.group(3)})",
-                            snippet=f"Official reporter opinion {_obj_cap.get('name') or _ttl_cap} decided {_dt_cap or ''}".strip(),
-                            date=_dt_cap,
-                            source="caselaw_access_project",
-                        )
-                    )
-                    _d_cap["docket_verified"] = True
-                    _d_cap["alt_legal_companion"] = True
-                    cap_hits.append(_d_cap)
                     break
         if cap_hits:
             verified_pdf_hits = cap_hits + verified_pdf_hits

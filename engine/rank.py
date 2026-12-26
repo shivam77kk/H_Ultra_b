@@ -1536,6 +1536,8 @@ class HybridRanker:
                     base -= 2.50
                 elif re.search(r"\b(?:married|settled|died|buried|journals?)\b", sl.content, re.I) and not re.search(r"\bborn\b", sl.content, re.I):
                     base -= 2.00
+                elif sl.content.count("\n- ") >= 3 and re.search(r"\b(?:medal|prize|award|fellow|honor)\b", sl.content, re.I) and not re.search(r"\bborn\b", sl.content, re.I):
+                    base -= 3.50
                 m_city_s = re.search(r"\b([a-z]{3,18})[- ]born\b|\bborn\s+(?:in|at)\s+([a-z]{3,18})\b", q_low)
                 if m_city_s and (m_city_s.group(1) or m_city_s.group(2)).lower() in sl.content.lower():
                     base += 1.60
