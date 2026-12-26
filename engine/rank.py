@@ -237,7 +237,7 @@ class HybridRanker:
                 return True
             if "web.archive.org" in u and not qt.as_of:
                 return True
-            if re.search(r"\b(?:security\s+verification|access\s+denied|400\s+bad\s+request|not\s+available\s+in\s+your\s+region)\b", t):
+            if re.search(r"\b(?:security\s+verification|access\s+denied|400\s+bad\s+request|could\s+not\s+process\s+your\s+request|not\s+available\s+in\s+your\s+region)\b", t):
                 return True
             if is_10k_q and re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", u):
                 return True
@@ -255,8 +255,9 @@ class HybridRanker:
         # Prefer clean docs (keep index mapping back to original docs list!)
         clean_orig = [i for i, d in enumerate(docs) if not _is_junk(d)]
         if role and role.strip() and q_core_toks:
+            pool_idx = clean_orig or list(range(n))
             on_topic = [
-                i for i in (clean_orig or list(range(n)))
+                i for i in pool_idx
                 if (q_core_toks & set(tokenize_bm25(f"{docs[i].get('title','')} {re.sub(r'[^a-z0-9]+', ' ', str(docs[i].get('url','')).lower())} {docs[i].get('text','')}")))
             ]
             # Require >= 2 surviving candidates so a role query never collapses down to 1 generic doc!
@@ -350,6 +351,8 @@ class HybridRanker:
             src_adj = 0.0
             if re.search(r"(?:/archives/edgar/data/|/supremecourt/text/|/usrep/|/register(?:/|$|\?)|/ordinance|/statute|/legislation|medal_table|final_standings)", url_l):
                 src_adj += 0.24
+            if re.search(r"\b(?:majority\s+opinion|u\.s\.\s+\d+|holding|case\s+law|claim)\b", q_low_d) and re.search(r"(?:/supremecourt/text/|/ll/usrep/|/usrep\d+/)", url_l):
+                src_adj += 0.42
             if re.search(r"^https?://(?:developers|docs|reference|api)\.", url_l):
                 src_adj += 0.28
             if re.search(r"\.(?:gov|edu)(?:/|$)", url_l):
@@ -364,11 +367,16 @@ class HybridRanker:
             m_loc = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", url_l)
             if m_loc and m_loc.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
                 src_adj -= 0.60
-            # Query-term relevance gate (only demotes completely off-topic docs with ZERO query overlap, e.g. EVCS for "mobile kitchen"!)
+            # Query-term relevance gate + soft coverage bonus on role queries:
+            # drops zero-overlap noise, rewards full-topic matches (e.g. "mobile kitchen" > "mobile" SIM card),
+            # while still letting a strongly role-matched doc (e.g. /security-model/) win via cross-encoder!
             if role and role.strip() and q_core_toks and any_has_q_overlap:
                 d_toks = set(tokenize_bm25(f"{d.get('title','')} {re.sub(r'[^a-z0-9]+', ' ', url_l)} {d.get('text','')}"))
-                if not (q_core_toks & d_toks):
+                ov_cnt = len(q_core_toks & d_toks)
+                if ov_cnt == 0:
                     src_adj -= 0.85
+                else:
+                    src_adj += 0.60 * (ov_cnt / len(q_core_toks))
             if re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d):
                 if re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", url_l):
                     src_adj -= 0.48
@@ -421,6 +429,19 @@ class HybridRanker:
             kept, dup_counts = deduplicate_indices([d.get("text", "") for d in docs], rep_scores, threshold=0.58)
 
         kept.sort(key=lambda i: final_scores[i], reverse=True)
+
+        # When primary-author measured evidence exists on a non-role query, drop affiliate/listicle spam!
+        has_primary_measured = any(
+            ev_scores[i].primary_hits >= 1
+            and ev_scores[i].measurements >= 1
+            and not ev_scores[i].is_listicle
+            and not ev_scores[i].is_affiliate
+            for i in kept
+        )
+        if has_primary_measured and not (role and role.strip()):
+            non_spam = [i for i in kept if not (ev_scores[i].is_listicle or ev_scores[i].is_affiliate)]
+            if non_spam:
+                kept = non_spam
 
         ranked: list[RankedCandidate] = []
         for i in kept:

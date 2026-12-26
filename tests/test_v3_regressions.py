@@ -285,3 +285,49 @@ def test_query_relevance_gate_and_locale_social_10q_demotion() -> None:
     r_10k = ranker.rank_documents("Intel Corporation FY2022 Form 10-K Consolidated Balance Sheets", docs_10k)
     assert "20221231" in docs_10k[r_10k[0].index]["url"]
 
+
+def test_v5_role_multi_term_spam_drop_edgar_date_and_claim_polarity() -> None:
+    """Regression V5: B9-1 multi-term role gate, B6-1 listicle drop, EDGAR date, and without-violated polarity."""
+    from engine.dates import extract_document_date
+    from engine.verify import analyze_claim_support
+
+    # 1. EDGAR filing period-end date from URL filename (never invented for non-EDGAR)
+    assert extract_document_date("<html><body><table><tr><td>Goodwill</td><td>67,886</td></tr></table></body></html>", url="https://www.sec.gov/Archives/edgar/data/789019/000095017023035122/msft-20230630.htm") == "2023-06-30"
+    assert extract_document_date("<html><body><p>no date</p></body></html>", url="https://example.org/msft-20230630.htm") is None
+
+    # 2. B9-1 multi-token overlap: single-word "mobile" SIM card must lose to "mobile kitchen"
+    r = HybridRanker()
+    docs_mk = [
+        {"url": "https://iir.example/sim", "title": "SIM card", "text": "Mobile network SIM card used by a disaster relief coordinator."},
+        {"url": "https://iir.example/mill", "title": "Food mill", "text": "Kitchen food mill used by a disaster relief coordinator."},
+        {"url": "https://iir.example/mk1", "title": "Mobile kitchen trailer", "text": "A mobile kitchen serves hot meals in emergency relief."},
+        {"url": "https://iir.example/mk2", "title": "Mobile kitchen deployment", "text": "Mobile kitchen unit for disaster relief feeding operations."},
+    ]
+    ranked_mk = r.rank_documents("what is a mobile kitchen", docs_mk, role="disaster relief coordinator")
+    assert docs_mk[ranked_mk[0].index]["url"] in {"https://iir.example/mk1", "https://iir.example/mk2"}
+
+    # 3. B6-1: drop affiliate/listicle spam when primary-author measured report exists
+    docs_b6 = [
+        {"url": "https://marta.example/bench", "title": "I ran five queues", "date": "2026-10-19", "text": "One 2-core server, 10,000 jobs a day, 30 days. I counted every job. Millrace used 105 MB and 0 lost jobs."},
+        {"url": "https://radar.example/top10", "title": "The 10 best job queues, ranked", "date": "2026-12-11", "text": "Top 10 best job queues ranked for 2027. We may earn a commission."},
+    ]
+    ranked_b6 = r.rank_documents("which job queue for 10,000 jobs a day on one server", docs_b6)
+    assert len(ranked_b6) == 1
+    assert docs_b6[ranked_b6[0].index]["url"] == "https://marta.example/bench"
+
+    # 4. B2: "without counsel violated" must NOT flip affirmative right claim to CONTRADICTED
+    v = analyze_claim_support(
+        'Does the majority opinion back the claim that "indigent defendants have a constitutional right to counsel"?',
+        [("Majority Opinion", "We hold that the right to the assistance of counsel is fundamental and conviction without counsel violated the Fourteenth Amendment.")],
+    )
+    assert v.stance == "supported"
+
+    # 5. B2: primary U.S. Reports / Cornell opinion beats secondary wiki on majority opinion queries
+    docs_law = [
+        {"url": "https://en.wikipedia.org/wiki/Sample_v._Board", "title": "Sample v. Board", "text": "Sample v. Board majority opinion landmark decision"},
+        {"url": "https://tile.loc.gov/storage-services/service/ll/usrep/usrep347/usrep347483/usrep347483.pdf", "title": "U.S. Reports Sample v. Board", "text": "Sample v. Board 347 U.S. 483 majority opinion"},
+    ]
+    r_law = r.rank_documents("Sample v. Board 347 U.S. 483 majority opinion", docs_law)
+    assert "usrep347" in docs_law[r_law[0].index]["url"]
+
+

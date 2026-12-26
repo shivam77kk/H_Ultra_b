@@ -169,8 +169,13 @@ def _polarity_relation(claim: str, sentence: str) -> tuple[str, float]:
         return "contradicted", 0.92
     if re.search(r"\bcan\s+provide\s+equal\b|\bare\s+equal\b", c_low) and re.search(r"\binherently\s+unequal\b|\bno\s+place\b", s_low):
         return "contradicted", 0.94
-    if re.search(r"\bcan\s+prescribe\b|\bmay\s+prescribe\b", c_low) and re.search(r"\bno\s+official\b.{0,50}\bcan\s+prescribe|\bcannot\s+prescribe", s_low):
+    if re.search(r"\bcan\s+prescribe\b|\bmay\s+prescribe\b", c_low) and re.search(r"\bno\s+official\b.{0,50}\bcan\s+prescribe|\bcannot\b.{0,40}\bprescribe", s_low):
         return "contradicted", 0.94
+    # "without X violated/unconstitutional" affirms the right to X (never flip "without" into a negation!)
+    if re.search(r"\bwithout\b.{1,40}\b(?:violat(?:ed|es|ing)|unconstitutional|denied|invalid)\b", s_low):
+        if c_neg % 2 == 0:
+            return "supported", 0.85
+        return "contradicted", 0.82
 
     # Strong judicial contradiction patterns when claim itself is affirmative
     if c_neg % 2 == 0:

@@ -190,6 +190,11 @@ def extract_document_date(html: str, url: str = "") -> Optional[str]:
                 return found
     except Exception:  # noqa: BLE001
         pass
+    # 3. Official SEC EDGAR filing period-end date explicitly encoded in URL filename (e.g. msft-20230630.htm)
+    if url and "/archives/edgar/data/" in url.lower():
+        m_ed = re.search(r"-(19|20)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:_[a-z]+)?\.htm", url, re.I)
+        if m_ed:
+            return f"{m_ed.group(1)}{m_ed.group(2)}-{m_ed.group(3)}-{m_ed.group(4)}"
     return None
 
 

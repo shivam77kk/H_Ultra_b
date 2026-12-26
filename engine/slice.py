@@ -280,6 +280,7 @@ def _slice_tables(
     url: str,
     doc_date: Optional[str],
     base_order: int,
+    doc_title: str = "",
 ) -> tuple[list[PageSlice], int]:
     """Produce standalone table slices (compact table or per-row/group slices with headers, units, caption, footnotes)."""
     slices: list[PageSlice] = []
@@ -302,6 +303,9 @@ def _slice_tables(
         prov, spoofed = classify_provenance(table, f"{caption} {heading}", heading=heading, url=url)
         prefix = provenance_title_prefix(prov, spoofed)
         label_base = caption or heading or "Table"
+        if doc_title and label_base.lower() in {"table", "filing table", "balance sheets", "consolidated balance sheets", "summary"}:
+            if doc_title.lower()[:20] not in label_base.lower():
+                label_base = f"{clip_chars(doc_title, 70)} — {label_base}"
         if units and units.lower() not in label_base.lower():
             meta_line = f"Table: {label_base} | Units: {units}"
         else:
@@ -350,16 +354,29 @@ def _slice_tables(
                     row_label = f"{raw_first} - {r[1].strip()}"
                 else:
                     row_label = raw_first
-                # Compact deduplicated key-value form cuts colspan-bloat tokens significantly
-                pairs: list[str] = []
+                # Emit clean deduplicated Markdown table row slice (matches H-FV-01 format!)
+                keep_cols = []
                 seen_pair: set[str] = set()
                 for i in range(len(headers)):
-                    if i < len(r) and r[i].strip():
-                        p = f"{headers[i]}: {r[i]}"
+                    val = r[i].strip() if i < len(r) else ""
+                    if val:
+                        p = f"{headers[i]}={val}"
                         if p not in seen_pair:
                             seen_pair.add(p)
-                            pairs.append(p)
-                row_content = f"{meta_line}\n" + " | ".join(pairs) + fn_line
+                            keep_cols.append((headers[i], val))
+                if keep_cols:
+                    row_content = (
+                        f"{meta_line}\n| "
+                        + " | ".join(h for h, _ in keep_cols)
+                        + " |\n| "
+                        + " | ".join("---" for _ in keep_cols)
+                        + " |\n| "
+                        + " | ".join(v for _, v in keep_cols)
+                        + " |"
+                        + fn_line
+                    )
+                else:
+                    row_content = meta_line + fn_line
                 row_tok = estimate_tokens(row_content)
                 title = clip_chars(f"{prefix} Table row: {row_label} ({label_base})".strip(), 110)
                 slices.append(
@@ -664,7 +681,7 @@ def _strip_ixbrl_bloat(raw_html: str) -> tuple[str, str]:
     return cleaned, scale_hint
 
 
-def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ixbrl_scale: str) -> list[PageSlice]:
+def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ixbrl_scale: str, doc_title: str = "") -> list[PageSlice]:
     """C-speed Lexbor table + key-heading extractor for huge (>1.2 MB) HTML filings."""
     from selectolax.lexbor import LexborHTMLParser
 
@@ -758,7 +775,11 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
                 um = _UNIT_BANNER_RE.search(" ".join(grid[ri]))
                 if um and not units:
                     units = um.group(0)
-        meta = f"Table: {heading or 'Filing table'}" + (f" | Units: {units}" if units else "") + (f" | Date: {doc_date}" if doc_date else "")
+        t_lbl = heading or "Filing table"
+        if doc_title and t_lbl.lower() in {"table", "filing table", "balance sheets", "consolidated balance sheets", "summary"}:
+            if doc_title.lower()[:20] not in t_lbl.lower():
+                t_lbl = f"{clip_chars(doc_title, 70)} — {t_lbl}"
+        meta = f"Table: {t_lbl}" + (f" | Units: {units}" if units else "") + (f" | Date: {doc_date}" if doc_date else "")
         body_rows = grid[body_start:]
         for r in body_rows[:90]:
             if not any(c.strip() for c in r):
@@ -766,15 +787,30 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
             r_lbl = r[0] or "row"
             if re.fullmatch(r"\d{1,4}[a-z*]?", r_lbl.strip(), re.I) and len(r) > 1 and r[1].strip():
                 r_lbl = f"{r_lbl.strip()} - {r[1].strip()}"
-            pairs: list[str] = []
+            keep_cols: list[tuple[str, str]] = []
             seen_pair: set[str] = set()
             for i in range(len(headers)):
-                if i < len(r) and r[i].strip():
-                    p = f"{headers[i]}: {r[i]}"
+                val = r[i].strip() if i < len(r) else ""
+                if val:
+                    h_clean = headers[i].strip().rstrip(":,")
+                    if i == 0 and re.fullmatch(r"(?:at\s+)?(?:december|september|june|march|august|january)\s+\d{1,2}", h_clean, re.I):
+                        h_clean = "Item"
+                    p = f"{h_clean}={val}"
                     if p not in seen_pair:
                         seen_pair.add(p)
-                        pairs.append(p)
-            content = f"{meta}\n" + " | ".join(pairs)
+                        keep_cols.append((h_clean, val))
+            if keep_cols:
+                content = (
+                    f"{meta}\n| "
+                    + " | ".join(h for h, _ in keep_cols)
+                    + " |\n| "
+                    + " | ".join("---" for _ in keep_cols)
+                    + " |\n| "
+                    + " | ".join(v for _, v in keep_cols)
+                    + " |"
+                )
+            else:
+                content = meta
             slices.append(
                 PageSlice(
                     slice_id=_make_slice_id(url, "table", f"{heading}-{r_lbl}", content, order),
@@ -821,7 +857,7 @@ def analyze_page(
     if len(raw_html) > 1_200_000 and "<table" in raw_html.lower():
         doc_date = extract_document_date(raw_html, url=eff_url)
         title = extract_title(raw_html, url=eff_url)
-        fast_slices = _fast_large_html_slices(raw_html, eff_url, doc_date, ixbrl_scale)
+        fast_slices = _fast_large_html_slices(raw_html, eff_url, doc_date, ixbrl_scale, doc_title=title)
         if fast_slices:
             plain_t = "\n\n".join(s.content for s in fast_slices[:200])
             return PageAnalysis(
@@ -890,7 +926,7 @@ def analyze_page(
     order = 0
 
     # 5. Table extraction (destroys extracted table nodes so prose pass won't duplicate them)
-    table_slices, order = _slice_tables(soup, eff_url, doc_date, order)
+    table_slices, order = _slice_tables(soup, eff_url, doc_date, order, doc_title=title)
     slices.extend(table_slices)
 
     # 6. Chart slices

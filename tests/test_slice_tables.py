@@ -53,6 +53,8 @@ def test_long_table_emits_standalone_row_slices():
     row_slices = [s for s in analysis.slices if s.kind == "table" and "Widget Model 12" in s.title]
     assert len(row_slices) == 1
     c = row_slices[0].content
-    assert "Latency p95: 112 ms" in c
-    assert "Error Rate: 22%" in c
+    assert "| Latency p95 |" in c
+    assert "| 112 ms |" in c
+    assert "| Error Rate |" in c
+    assert "| 22% |" in c
     assert "Note: Single-node test run." in c

@@ -742,8 +742,30 @@ class Fetcher:
 
         # Rewrite verbose prompt instructions into crisp keywords for external search APIs
         api_query = rewrite_search_query(query)
-        # Parallel fusion: query You.com + Tavily concurrently when both configured (dramatically boosts recall!)
-        if provider == "auto" and settings.search_fusion and settings.you_api_key and settings.tavily_api_key:
+        # Parallel fusion: query SerpAPI (Google) + You.com + Tavily concurrently when 2+ configured
+        if provider == "auto" and settings.search_fusion and sum(bool(k) for k in (settings.serpapi_api_key, settings.you_api_key, settings.tavily_api_key)) >= 2:
+            coros: list[tuple[str, Any]] = []
+
+            async def _call_serpapi() -> list[SearchHit]:
+                r = await self._client.get(
+                    "https://serpapi.com/search.json",
+                    params={"q": api_query, "api_key": settings.serpapi_api_key, "num": max_results},
+                    timeout=min(5.5, rem),
+                )
+                r.raise_for_status()
+                data = r.json()
+                return [
+                    SearchHit(
+                        url=h["link"],
+                        title=h.get("title") or h["link"],
+                        snippet=h.get("snippet", ""),
+                        date=h.get("date", "")[:10] if isinstance(h.get("date"), str) and re.match(r"^\d{4}-\d{2}-\d{2}", h["date"]) else None,
+                        source="serpapi",
+                    )
+                    for h in (data.get("organic_results") or [])[:max_results]
+                    if h.get("link")
+                ]
+
             async def _call_you() -> list[SearchHit]:
                 r = await self._client.get(
                     "https://api.ydc-index.io/search",
@@ -785,19 +807,28 @@ class Fetcher:
                     if h.get("url")
                 ]
 
-            you_res, tav_res = await asyncio.gather(_call_you(), _call_tavily(), return_exceptions=True)
-            you_hits = you_res if isinstance(you_res, list) else []
-            tav_hits = tav_res if isinstance(tav_res, list) else []
-            if isinstance(you_res, Exception):
-                warnings.append(make_warning("other", f"Search backend 'you' unavailable: {type(you_res).__name__}"))
-            if isinstance(tav_res, Exception):
-                warnings.append(make_warning("other", f"Search backend 'tavily' unavailable: {type(tav_res).__name__}"))
-            if you_hits or tav_hits:
+            if settings.serpapi_api_key:
+                coros.append(("serpapi", _call_serpapi()))
+            if settings.you_api_key:
+                coros.append(("you", _call_you()))
+            if settings.tavily_api_key:
+                coros.append(("tavily", _call_tavily()))
+
+            results_all = await asyncio.gather(*(c for _, c in coros), return_exceptions=True)
+            pools: list[tuple[str, list[SearchHit]]] = []
+            for (name, _), res in zip(coros, results_all):
+                if isinstance(res, list) and res:
+                    pools.append((name, res))
+                elif isinstance(res, Exception):
+                    warnings.append(make_warning("other", f"Search backend '{name}' unavailable: {type(res).__name__}"))
+
+            if pools:
                 merged: list[SearchHit] = []
                 seen_u: set[str] = set()
-                cap = max(max_results, 14)
-                for idx in range(max(len(you_hits), len(tav_hits))):
-                    for pool in (you_hits, tav_hits):
+                cap = max(max_results, 16)
+                max_len = max(len(p) for _, p in pools)
+                for idx in range(max_len):
+                    for _, pool in pools:
                         if idx < len(pool):
                             cu = canonicalize_url(pool[idx].url)
                             if cu and cu not in seen_u:
@@ -807,7 +838,7 @@ class Fetcher:
                                     break
                     if len(merged) >= cap:
                         break
-                backend = "you+tavily" if (you_hits and tav_hits) else ("you" if you_hits else "tavily")
+                backend = "+".join(n for n, _ in pools)
                 return merged, warnings, backend
 
         order = [provider] if provider != "auto" else ["you", "brave", "tavily", "serper", "serpapi", "exa", "searxng", "ddg"]
