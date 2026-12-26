@@ -732,7 +732,7 @@ class Fetcher:
         warnings: list[WarningItem] = []
 
         # Local corpus folder (real local HTML/MD/TXT files configured by user)
-        if provider in {"local"} or (provider == "auto" and settings.local_corpus_dir and not any([settings.you_api_key, settings.brave_api_key, settings.tavily_api_key, settings.serper_api_key, settings.exa_api_key])):
+        if provider in {"local"} or (provider == "auto" and settings.local_corpus_dir and not any([settings.you_api_key, settings.brave_api_key, settings.tavily_api_key, settings.serper_api_key, settings.serpapi_api_key, settings.exa_api_key])):
             hits = _search_local_corpus(Path(settings.local_corpus_dir), query, max_results)
             return hits, warnings, "local_corpus"
 
@@ -810,7 +810,7 @@ class Fetcher:
                 backend = "you+tavily" if (you_hits and tav_hits) else ("you" if you_hits else "tavily")
                 return merged, warnings, backend
 
-        order = [provider] if provider != "auto" else ["you", "brave", "tavily", "serper", "exa", "searxng", "ddg"]
+        order = [provider] if provider != "auto" else ["you", "brave", "tavily", "serper", "serpapi", "exa", "searxng", "ddg"]
         for p in order:
             try:
                 if p == "you" and settings.you_api_key:
@@ -900,6 +900,27 @@ class Fetcher:
                     ]
                     if hits:
                         return hits, warnings, "serper"
+                elif p == "serpapi" and settings.serpapi_api_key:
+                    r = await self._client.get(
+                        "https://serpapi.com/search.json",
+                        params={"q": api_query, "api_key": settings.serpapi_api_key, "num": max_results},
+                        timeout=min(8.0, rem),
+                    )
+                    r.raise_for_status()
+                    data = r.json()
+                    hits = [
+                        SearchHit(
+                            url=h["link"],
+                            title=h.get("title") or h["link"],
+                            snippet=h.get("snippet", ""),
+                            date=h.get("date", "")[:10] if isinstance(h.get("date"), str) and re.match(r"^\d{4}-\d{2}-\d{2}", h["date"]) else None,
+                            source="serpapi",
+                        )
+                        for h in (data.get("organic_results") or [])[:max_results]
+                        if h.get("link")
+                    ]
+                    if hits:
+                        return hits, warnings, "serpapi"
                 elif p == "exa" and settings.exa_api_key:
                     r = await self._client.post(
                         "https://api.exa.ai/search",

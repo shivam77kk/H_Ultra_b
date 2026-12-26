@@ -797,7 +797,7 @@ async def health():
         "browser_enabled": settings.browser_enabled,
         "search_provider": settings.search_provider,
         "has_api_key": any(
-            [settings.you_api_key, settings.brave_api_key, settings.tavily_api_key, settings.serper_api_key, settings.exa_api_key, settings.searxng_url]
+            [settings.you_api_key, settings.brave_api_key, settings.tavily_api_key, settings.serper_api_key, settings.serpapi_api_key, settings.exa_api_key, settings.searxng_url]
         ),
         "has_searxng": bool(settings.searxng_url),
         "has_local_corpus": bool(settings.local_corpus_dir),
