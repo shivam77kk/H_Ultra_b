@@ -66,7 +66,7 @@ bash run-benchmark.sh
 | `engine/safety.py` | Strips CSS-hidden text (`display:none`, `visibility`, `opacity:0`, CSS Color 4 slash-alpha `rgb(... / 0)`, `filter: opacity(0)`, zero-size, offscreen, `clip`, `clip-path`, same fg/bg, `hidden`, `aria-hidden`, HTML comments, zero-width unicode) from ranking while preserving **visible quoted/reported attacks** as data with warnings. Labels UGC provenance (`[Review]`, `[Comment]`, `[Forum Reply]`) and flags/demotes instruction-like text inside embedded/XHR JSON. |
 | `engine/clean.py` | Fast C-level `selectolax.lexbor` boilerplate stripping keeping tables/charts intact, with `trafilatura` fallback for prose-only articles. |
 | `engine/charts.py` | Priority ladder: `<figcaption>` / SVG `<title>`/`aria-label`/`<text>`/`data-*` → script chart config JSON (Chart.js, Highcharts, Plotly, Vega, ECharts; safe brace matching, zero `eval`) → linked CSV/JSON → browser instances → SVG geometry interpolation (always marked `derived`). |
-| `engine/slice.py` | Expands `rowspan`/`colspan`, merges EDGAR-style `$` spacer cells, preserves captions/units/footnotes, emits compact standalone per-row slices (`key: val` without repeated Markdown separator rows on large HTML), parses Caselaw Access Project opinion JSON (`official-opinion` vs `court-dissent`/`court-concurrence`), PyMuPDF query-guided PDF scanning, compact 12-char deterministic `slice_id` (`<kind>-<sha1_10>`). |
+| `engine/slice.py` | Expands `rowspan`/`colspan`, merges EDGAR-style `$` spacer cells, preserves captions/units/footnotes, emits standalone per-row slices (4-line Markdown tables on large HTML/EDGAR), parses Caselaw Access Project opinion JSON (`official-opinion` vs `court-dissent`/`court-concurrence`), PyMuPDF query-guided PDF scanning, compact 12-char deterministic `slice_id` (`<kind>-<sha1_10>`). |
 | `engine/constraints.py` | Extracts structured query constraints (entity/metric/year/edition/unit hints) to guide ranking and slicing. |
 | `engine/dates.py` | Query as-of date & edition parsing, conservative document date extraction (structured metadata first; returns `null` when unknown), rule-transition extractor (`effective`, `amended`, `suspended`, `superseded`, `restored`, `future`), timeline resolver, and amendment/edition link discovery. |
 | `engine/verify.py` | Separates holdings/decisions from party arguments, dissents, background, and citations. Evaluates claim polarity (handling `"not just"` contrast clauses) and pins the deciding sentence slice first. |
@@ -88,15 +88,21 @@ bash run-benchmark.sh
 | R42 | `r42-best-47` (`63dbde2`) | `47/55` | `1005` | `3m48s` | `0` | 15 | 7 | 2 | 1 | 6 | 1 | 8 | 2 | 5 |
 | R43 | `r43-best-49` (`e46f92f`) | `49/55` | `996` | `3m56s` | `0` | 15 | **9** | 2 | 1 | 6 | 1 | 8 | 2 | 5 |
 | R44 | `41e9671` | `48/55` | `914` | `3m32s` | `0` | 15 | 9 | 2 | 1 | 5 | 1 | 8 | 2 | 5 |
-| **R45** | **`r45-best-49` (`3c60872`)** | **`49/55`** | **`960`** | `3m52s` | `0` | 15 | **9** | 2 | 1 | 5 | 1 | 8 | 2 | **6** |
+| **R45** | **`r45-best-49` (`3c60872`)** | **`49/55`** | `960` | `3m52s` | `0` | 15 | **9** | 2 | 1 | 5 | 1 | 8 | 2 | **6** |
 | R46 | `fc5251e` | `47/55` | `959` | `3m50s` | `0` | 15 | 9 | 2 | 1 | 4 | 1 | 8 | 2 | 5 |
+| R47 | `b745e21` (`V54`) | `37/55` | `524` | `2m42s` | `0` | 9 | 9 | 2 | 1 | 5 | 1 | 4 | 2 | 4 |
+| R48 | `e0f3ec8` (`V55`) | `47/55` | `691` | `2m56s` | `0` | **15** | **9** | **2** | **1** | 5 | **1** | **8** | 2 | 4 |
+| R49 | `567f072` (`V56b`) | `48/55` | `700` | `3m11s` | `0` | **15** | 8 | **2** | **1** | **6** | **1** | **8** | 2 | 5 |
+| **R50** | **`r50-48-672t` (`82fb19d`)** | **`48/55`** | **`672`** | `3m03s` | `0` | **15** | **9** | **2** | **1** | **6** | **1** | **8** | 2 | 4 |
 
-- **Union across R43–R46**: `50/55` (`A2-05`, `A2-08`, `H-MH-09`, `H-MH-02`, and `H-MH-12` all stabilized `PASS`).
-- **Live leaderboard snapshot** (`198` entries on `bench.hack.produck.dev/v1/leaderboard/flame`): `0` teams solved `B9=4/4`; all eight `54/55` entries sit at `B9=3/4, B10=9/9`.
-- **Post-R46 offline improvements (`V52a`–`V52d`, not yet submitted as R47)**:
-  - `V52a` (`ad87713`): raised front-matter acceptance-count ranking, demoted `<product>-cms` docs on LTS queries, deduped short PEP / ACL volume-wrapper URLs.
-  - `V52b+V52c` (`92eb408`): compact 2-line large-HTML table rows (offline R45 `/inspect` saved `50–127` tok/table), general `exact_release_match`/structural single-doc `limit=1` + SEC EDGAR accession dedup, CSS Color 4 slash-alpha + `filter: opacity(0)` stripping, embedded/XHR JSON injection warning + provenance demotion.
-  - `V52d`: compact 12-char `slice_id` (`<kind>-<sha1_10>`) and evidence-backed `/inspect` outline cap (`3` on non-UGC/non-release-notes/non-rule-timeline pages, `6` preserved when reviews/comments/forum-replies/release notes/rule timelines exist — backed by R45+R46 telemetry showing `365/365` open-web `/open` calls picked rank `0`).
+- **Best saved tags**: `r45-best-49` (`3c60872`, highest single-run score `49/55 @ 960t`, displayed on the practice board) and **`r50-48-672t` (`82fb19d`, `48/55 @ 672t`, `42/42` on `B1–B7`, `-30.0%` fewer median tokens)**.
+- **Union across R45–R50**: `50/55` (`A5-07`, `A5-09`, `A2-05`, `H-MH-02`, `H-MH-08`, `H-MH-09`, `H-MH-10`, `H-MH-12`, and `H-MH-13` all proven passing).
+- **Live leaderboard snapshot** (`215` entries on `bench.hack.produck.dev/v1/leaderboard/flame`): `0` teams solved `B9=4/4`; `0` final entries submitted yet; all eight `54/55` entries sit at `B9=3/4, B10=9/9`.
+- **Key improvements (`V52a`–`V57`)**:
+  - `V52a`–`V52d` (`ad87713`–`97f2c0c`): front-matter acceptance-count ranking, `<product>-cms` demotion on LTS queries, CSS Color 4 slash-alpha + `filter: opacity(0)` stripping, embedded/XHR JSON injection warning + provenance demotion, compact 12-char `slice_id` (`<kind>-<sha1_10>`), and evidence-backed `/inspect` outline cap (`3` on plain prose/tables; `6` preserved when reviews/comments/forum-replies/release notes/rule timelines exist — backed by R45+R46 telemetry showing `365/365` open-web `/open` calls picked rank `0`).
+  - `V53`–`V54` (`f742374`, `b745e21`): PDF HTTP timeout `6s→10s` + 1 transient retry, `<th>` bare numeric footnote cleanup, verbose finance pricing prose compaction, `.gov`/`.edu` factual authority boost, lifespan death-date guard in `htmldate`, `networkidle`→`600ms` login settle in `browser.py`, and honest `partial` warning on `>12 MB` HTML.
+  - `V55` (`e0f3ec8`): reverted two `R47` regressions — restored 4-line Markdown tables on large HTML/EDGAR and removed `seen_edgar_acc` accession dedup (plus filtered Exhibit 32 stubs), recovering `B1: 9→15`, `B7: 4→8`, and `A5-07` `PASS`; restored factual `limit=3`.
+  - `V56`–`V57` (`9005208`–`82fb19d`): `endoflife.date` 1 retry + `3.8s` timeout (`A5-09` `PASS`), reverted `multihop.py` `all_covered` cap, Britannica `/topic/`→Wikipedia REST probe, disambiguation/maintenance-banner demotion + explicit `"was born"` sentence boost (`H-MH-02` `PASS`), fast `static.case.law` `F.2d`/`F.3d` lookup before slow docket searches (`A2-05` `PASS`, `B2: 9/9`), and award-infobox bullet demotion on birth queries.
 
 ## Measured Local Benchmarks (Apple M5, 16 GB RAM, Python 3.12.16)
 
@@ -107,14 +113,14 @@ bash run-benchmark.sh
 | Cold `server.py` TCP listen ready | `3.69s`–`4.33s` (ML loaded + warmed) | `30.0s` |
 | Synthetic 158 KiB / 40-table HTML parse | `381ms` | `< 20s` call budget |
 | Real `hack.produck.dev/flame/benchmark` slice reduction | `30,617` → `938` tokens (**96.9% saved**, max slice `266` tok) | Minimal tokens |
-| Unit & integration tests (`pytest`) | `180 passed` (contract, classes 1–10, PDF tables, iXBRL 1.2 MB+, CAP opinion JSON, role/multihop, safety, token caps, replay) | All passing |
+| Unit & integration tests (`pytest`) | `194 passed in 15.95s` (contract, classes 1–10, PDF tables, iXBRL 1.2 MB+, CAP opinion JSON, role/multihop, safety, token caps, replay) | All passing |
 
 ## Spec Reconciliations & Known Limits
 
 1. **`account` logging**: Official benchmark guide documents `{username, password, login_url, cookie}` and mandates **"do not log it."** We never log or persist any `account` field value.
 2. **Warning codes**: Contract limits `warnings[].code` to `{login_required, not_found, outdated, injection, partial, other}`. Locked pages emit `login_required` with `"locked"` in `detail`.
 3. **Open-web search**: Without an API key in `.env`, DuckDuckGo HTML returns an anti-bot challenge and yields 0 hits with an honest warning. Configure a search API key for open-web benchmark tasks.
-4. **Persistent `missing_fact` gap**: Five tasks (`B9-2`, `B9-5`, `H-MH-04`, `H-MH-07`, `H-MH-11`) continued to score `missing_fact` in R46 even though every required literal fact was verified verbatim in the returned `/open` slices with `warnings: []` and zero HTTP≥400 errors.
+4. **Persistent `missing_fact` gap**: Five tasks (`B9-2`, `B9-5`, `H-MH-04`, `H-MH-07`, `H-MH-11`) continued to score `missing_fact` through R50 even though every required literal fact appeared verbatim in the returned `/open` slices with `warnings: []` and zero HTTP≥400 errors.
 5. **Security boundary note**: Very large HTML documents bypass full BeautifulSoup CSS-hidden sanitization above size cutoffs to stay inside the `20 s` deadline (fast Lexbor table/prose parsing runs instead).
 6. **Produck status**: `draw-theme` brief, `find-workflow`, and `save-workflow` skills were not installed locally in this environment (and `agentic.tryproduck.com/hackathon/flame` is auth-gated). Build verification relied on the public benchmark spec, `run-benchmark.sh`, `pytest`, offline replay, and live local checks.
 7. **Optional LLM**: Disabled by default (`ENABLE_LLM=0`). Full non-LLM path executes all features.
