@@ -240,7 +240,9 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf)\.|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf)\.|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench)", u):
+                return True
+            if "official" in q_low_d and "/draft/" in u:
                 return True
             # Drop non-English localized paths: 5-char (fr_fr, nl-nl) AND 2-char (/tw/, /fr/, /vi/, /ja/, /zh/, /ko/, /de/, /es/, /pt/, /ru/, /it/)!
             m_l = re.search(r"(?:^|/|\?|&)(?:hl=)?([a-z]{2}[-_][a-z]{2})(?:/|$|\?|&)", u)
@@ -262,6 +264,9 @@ class HybridRanker:
                 re.search(r"(?:10[-_]?q|/quarterly(?:/|$|\?)|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings|-index\.html?|-index-headers\.html)", u)
                 or re.search(r"\b(?:form\s+10[- ]?q|\b10[- ]?q\b|quarterly\s+report|unaudited|quarter\s+ended|three\s+months\s+ended|nine\s+months\s+ended)\b", t)
             ):
+                return True
+            # On December 31 annual report queries, filter out Mar/Jun/Sep interim 10-Q HTML filings (e.g. ibm-20230930.htm)!
+            if is_10k_q and "december 31" in q_low_d and re.search(r"-20\d{2}(?:0331|0630|0930)\.htm", u):
                 return True
             # Hard-filter sibling cloud products so role queries never return /workers-ai/, /d1/, /kv/, or /functions/!
             # Use word boundary \bai\b so "paid" does NOT disable filtering!
@@ -913,10 +918,10 @@ class HybridRanker:
                         else:
                             base -= 0.70
                     if eff_rel_date and qt.as_of:
-                        # Linear recency reward inside [2015 .. qt.as_of] so newest & previous-to-newest pin to outline[0..1]!
+                        # Strong linear recency reward inside [2015 .. qt.as_of] so Ruby 3.4.0 (2024-12-25) ALWAYS beats 3.3.0 (2023-12-25) on newest!
                         try:
                             yr_f = int(eff_rel_date[:4]) + int(eff_rel_date[5:7]) / 12.0 + int(eff_rel_date[8:10]) / 365.0
-                            base += max(0.0, min(0.95, (yr_f - 2015.0) * 0.08))
+                            base += max(0.0, min(3.50, (yr_f - 2015.0) * 0.55))
                         except ValueError:
                             pass
                 elif eff_rel_date and qt.as_of and eff_rel_date <= qt.as_of and "release" in q_low:

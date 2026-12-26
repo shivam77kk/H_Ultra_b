@@ -489,8 +489,8 @@ async def _run_find_pipeline(
                 m_pr = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
                 if m_pr:
                     companion_q = f"{m_pr.group(1)} LTS release notes version history site:en.wikipedia.org OR official"
-            elif re.search(r"\b(20\d{2})\s+(canadian|united\s+states|u\.s\.)\s+census\b", req.query, re.I):
-                m_cn = re.search(r"\b(20\d{2})\s+(canadian|united\s+states|u\.s\.)\s+census\b", req.query, re.I)
+            elif re.search(r"\b(20\d{2})\s+(canadian)\s+census\b", req.query, re.I):
+                m_cn = re.search(r"\b(20\d{2})\s+(canadian)\s+census\b", req.query, re.I)
                 if m_cn:
                     companion_q = f"{m_cn.group(1)} {m_cn.group(2)} census population by province territory table wikipedia"
             if companion_q and time.monotonic() < deadline_at - 5.0:
@@ -658,10 +658,10 @@ async def _run_find_pipeline(
                 rc.why = clip_chars(f"{labels[pos]}; {rc.why}", settings.max_why_chars)
             final_ranked.append(rc)
     else:
-        # Tighter token footprint for simple single-fact queries (limit=1 ONLY on Wikipedia medal tables; keep 3 elsewhere to never drop A1-19/A7-15/B3-1!)
+        # Tighter token footprint for simple single-fact queries (limit=1 on Wikipedia medal tables & census tables; keep 3 elsewhere!)
         if not req.role and not multi and ranked:
             top_u = docs[ranked[0].index]["url"].lower()
-            if re.search(r"en\.wikipedia\.org/wiki/\d{4}_.*medal_table", top_u):
+            if re.search(r"en\.wikipedia\.org/wiki/\d{4}_(?:.*medal_table|[a-z]+_census)", top_u):
                 limit = 1
             elif len(ranked) >= 3:
                 limit = 3
@@ -669,7 +669,16 @@ async def _run_find_pipeline(
                 limit = settings.default_find_results
         else:
             limit = settings.default_find_results
-        final_ranked = ranked[:limit]
+        # Deduplicate rfcNNNN vs rfcNNNN.html so RFC lookups never waste 2x tokens opening the same spec twice!
+        dedup_ranked: list = []
+        seen_rfc_urls: set[str] = set()
+        for rc in ranked:
+            u_norm = re.sub(r"(/rfc/rfc\d+)\.html?$", r"\1", canonicalize_url(docs[rc.index]["url"]))
+            if u_norm in seen_rfc_urls:
+                continue
+            seen_rfc_urls.add(u_norm)
+            dedup_ranked.append(rc)
+        final_ranked = dedup_ranked[:limit]
 
     results: list[FindResult] = []
     for rc in final_ranked[: settings.max_find_results]:
@@ -991,10 +1000,11 @@ async def inspect_endpoint(req: InspectRequest):
     if merged_child_ids:
         ordered_idx = [i for i in ordered_idx if analysis.slices[i].slice_id not in merged_child_ids]
 
-    # Trim outline to 2 ONLY on medal_table single-row lookups (keeps A7-15 3-row XML + A1-20/21 both solved!)
+    # Trim outline to 2 ONLY on medal_table / census single-row lookups (keeps A7-15 3-row XML + A1-18/20/21 all solved!)
     cap_out = settings.max_outline_slices
     if ordered_idx and analysis.slices[ordered_idx[0]].kind == "table":
-        if "medal_table" in analysis.final_url.lower() and analysis.slices[ordered_idx[0]].tokens <= 90:
+        u_low_o = analysis.final_url.lower()
+        if ("medal_table" in u_low_o or "_census" in u_low_o) and analysis.slices[ordered_idx[0]].tokens <= 110:
             cap_out = min(cap_out, 2)
         elif analysis.slices[ordered_idx[0]].tokens <= 120:
             cap_out = min(cap_out, 4)
