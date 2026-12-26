@@ -981,9 +981,9 @@ class Fetcher:
                 if isinstance(res, list) and res:
                     pools.append((name, res))
                 elif isinstance(res, Exception):
-                    if isinstance(res, httpx.HTTPStatusError) and res.response.status_code in {402, 429, 432}:
-                        _provider_cooldown_until[name] = time.monotonic() + 600.0
-                        logger.warning("Search backend '%s' HTTP %s; cooling down 600s", name, res.response.status_code)
+                    if isinstance(res, httpx.HTTPStatusError) and res.response.status_code in {400, 402, 429, 432}:
+                        _provider_cooldown_until[name] = time.monotonic() + (3600.0 if res.response.status_code in {400, 402, 432} else 600.0)
+                        logger.warning("Search backend '%s' HTTP %s; cooling down", name, res.response.status_code)
                     warnings.append(make_warning("other", f"Search backend '{name}' unavailable: {type(res).__name__}"))
 
             if pools:
