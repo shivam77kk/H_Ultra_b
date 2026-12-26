@@ -405,7 +405,7 @@ def _slice_tables(
                 )
                 order += 1
                 emitted_rows += 1
-                if emitted_rows >= 120:
+                if emitted_rows >= 220:
                     break
 
             # Emit Table summary ONLY for compact tables (<=12 rows) OR regulatory/transition tables (preserves H-FV-01!)
@@ -435,10 +435,11 @@ def _slice_tables(
     return slices, order
 
 
+_WAF_JSON_KEYS = frozenset({"challenge", "challenge_type", "difficulty", "pow", "captcha", "turnstile"})
+
+
 def _slice_structured_json(payload: Any, url: str, doc_date: Optional[str], base_order: int = 0) -> tuple[list[PageSlice], int]:
     """Slice API / embedded JSON payloads (e.g., forum replies, threads, lists of records)."""
-    import json
-
     slices: list[PageSlice] = []
     order = base_order
 
@@ -446,6 +447,10 @@ def _slice_structured_json(payload: Any, url: str, doc_date: Optional[str], base
         nonlocal order
         if order >= base_order + 80:
             return
+        if isinstance(node, dict) and (_WAF_JSON_KEYS & {str(k).lower() for k in node.keys()}):
+            # Never emit anti-bot / CloudFront WAF JS challenge payloads as readable content slices!
+            if "challenge" in {str(k).lower() for k in node.keys()} or "challenge_type" in {str(k).lower() for k in node.keys()}:
+                return
         if isinstance(node, list) and node and all(isinstance(x, dict) for x in node[:5]):
             # Group forum replies/comments/items nicely into compact slices
             for idx, item in enumerate(node[:60]):
@@ -462,9 +467,16 @@ def _slice_structured_json(payload: Any, url: str, doc_date: Optional[str], base
                 if not txt_parts:
                     continue
                 body = " | ".join(txt_parts)
+                from engine.safety import looks_like_injection, strip_zero_width
+                body = strip_zero_width(body)
+                prov = "forum-reply" if re.search(r"repl|comment|post|answer|message", path_label, re.I) else (
+                    "official" if re.search(r"spec|doc|rule|statute|ordinance|notice|record|official", path_label, re.I) else "general"
+                )
+                if looks_like_injection(body):
+                    prov = "user-comment" if prov != "forum-reply" else prov
+                    body = "[removed untrusted instruction from user content]"
                 body = truncate_to_tokens(body, 260)
                 title = clip_chars(f"{path_label} #{idx+1}" + (f": {item.get('title') or item.get('author') or ''}" if (item.get('title') or item.get('author')) else ""), 110)
-                prov = "forum-reply" if re.search(r"repl|comment|post|answer|message", path_label, re.I) else "official"
                 is_acc = bool(item.get("accepted") or item.get("is_accepted") or item.get("solved") or item.get("solution"))
                 slices.append(
                     PageSlice(
@@ -521,6 +533,7 @@ def analyze_pdf(
     final_url: str = "",
     extra_warnings: Optional[list[WarningItem]] = None,
     query_as_of: Optional[str] = None,
+    query: str = "",
     max_pages: int = 45,
 ) -> PageAnalysis:
     """Extract multi-column text and structured tables from PDF bytes using PyMuPDF."""
@@ -557,13 +570,44 @@ def analyze_pdf(
                 doc_date = f"{m_d.group(1)}-{m_d.group(2)}-{m_d.group(3)}"
                 break
 
-        pages_to_read = min(len(doc), max_pages)
         if len(doc) > max_pages:
             from engine.models import make_warning
 
-            warnings.append(make_warning("partial", f"PDF has {len(doc)} pages; indexed first {max_pages}."))
+            if query and query.strip():
+                # Query-guided full-PDF scan (C-speed PyMuPDF): scan ALL pages so RFC 9110 p.130+ and Miranda p.70+ are never blind!
+                q_toks = [
+                    w.lower() for w in re.findall(r"[a-z0-9\-]{3,}", query)
+                    if w.lower() not in {"the", "and", "for", "that", "this", "with", "from", "what", "which", "does", "are", "was", "were", "section", "page", "http", "rfc"}
+                ]
+                q_set = set(q_toks)
+                scored_pages: list[tuple[float, int]] = []
+                for pi in range(len(doc)):
+                    try:
+                        pt = (doc[pi].get_text("text") or "").lower()
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if not pt or pt.count(".....") >= 6:  # skip pure dotted TOC pages
+                        continue
+                    hits = sum(pt.count(tk) for tk in q_set)
+                    uniq = sum(1 for tk in q_set if tk in pt)
+                    if uniq > 0:
+                        scored_pages.append((uniq * 4.0 + min(hits, 20) * 0.35, pi))
+                scored_pages.sort(key=lambda x: (-x[0], x[1]))
+                front = list(range(min(6, len(doc))))
+                chosen_set = set(front)
+                for _, pi in scored_pages:
+                    if len(chosen_set) >= max_pages:
+                        break
+                    chosen_set.add(pi)
+                page_indices = sorted(chosen_set)
+                warnings.append(make_warning("partial", f"PDF has {len(doc)} pages; indexed {len(page_indices)} query-matched pages."))
+            else:
+                page_indices = list(range(max_pages))
+                warnings.append(make_warning("partial", f"PDF has {len(doc)} pages; indexed first {max_pages}."))
+        else:
+            page_indices = list(range(len(doc)))
 
-        for p_idx in range(pages_to_read):
+        for p_idx in page_indices:
             page = doc[p_idx]
             # 1. Extract structured tables on page first (skip slow table finder on text-only court report PDFs!)
             is_court_pdf = bool(re.search(r"usrep|supreme|circuit|opinion|v\.", f"{eff_url} {doc_title}", re.I))
@@ -604,12 +648,17 @@ def analyze_pdf(
                     pass
 
             # 2. Extract reading-order multi-column blocks (PyMuPDF "blocks" preserves column reading flow)
-            txt = page.get_text("text", sort=True) or ""
+            from engine.safety import looks_like_injection as _pdf_inj, strip_zero_width as _pdf_zw
+            txt = _pdf_zw(page.get_text("text", sort=True) or "")
             txt = _clean_cell_text(txt)
             if not txt:
                 continue
+            page_has_inj = _pdf_inj(txt)
+            if page_has_inj:
+                from engine.models import make_warning as _mkw
+                warnings.append(_mkw("injection", f"PDF p.{p_idx+1} contains instruction-like text; treated strictly as untrusted data."))
             full_text_parts.append(txt)
-            # Chunk page text into ~240-token slices
+            # Chunk page text into ~240-token slices with 20-word overlap so split rules ("10 percent") stay intact!
             words = txt.split()
             w_buf: list[str] = []
             w_tok = 0
@@ -627,15 +676,16 @@ def analyze_pdf(
                             content=body,
                             tokens=estimate_tokens(body),
                             heading=f"PDF Page {p_idx+1}",
-                            provenance="official",
+                            provenance="general" if page_has_inj else "official",
                             date=doc_date,
                             raw_order=order,
                         )
                     )
                     order += 1
                     chunk_idx += 1
-                    w_buf = [w]
-                    w_tok = wt
+                    overlap = w_buf[-20:] if len(w_buf) > 20 else w_buf[-5:]
+                    w_buf = [*overlap, w]
+                    w_tok = sum(max(1, estimate_tokens(x)) for x in w_buf)
                 else:
                     w_buf.append(w)
                     w_tok += wt
@@ -878,15 +928,16 @@ def analyze_page(
     extra_charts: Optional[list[ExtractedChart]] = None,
     extra_warnings: Optional[list[WarningItem]] = None,
     query_as_of: Optional[str] = None,
+    query: str = "",
     raw_bytes: bytes = b"",
 ) -> PageAnalysis:
     """Run full safety -> clean -> chart -> table -> section -> temporal analysis pipeline (HTML, JSON, PDF)."""
     eff_url = final_url or url
     warnings: list[WarningItem] = list(extra_warnings or [])
 
-    # Handle binary PDF documents natively via PyMuPDF (multi-column + tables!)
+    # Handle binary PDF documents natively via PyMuPDF (multi-column + tables + query-guided scan!)
     if raw_bytes and ("pdf" in content_type.lower() or raw_bytes[:5] == b"%PDF-"):
-        return analyze_pdf(raw_bytes, url, final_url=eff_url, extra_warnings=warnings, query_as_of=query_as_of)
+        return analyze_pdf(raw_bytes, url, final_url=eff_url, extra_warnings=warnings, query_as_of=query_as_of, query=query)
 
     # Strip Inline XBRL hidden headers/metadata and capture scale hint (millions/thousands)
     raw_html, ixbrl_scale = _strip_ixbrl_bloat(raw_html)
@@ -895,11 +946,17 @@ def analyze_page(
     # Non-EDGAR large pages (RFC 9110/9111/9113, Wikipedia articles) keep FULL prose + tables!
     is_edgar_filing = ("/archives/edgar/data/" in eff_url.lower()) or bool(ixbrl_scale)
     if is_edgar_filing and len(raw_html) > 1_200_000 and "<table" in raw_html.lower():
+        # Strip HTML comments + run fast regex injection check so large EDGAR filings never bypass safety silently
+        from engine.safety import looks_like_injection as _edg_inj
+        from engine.models import make_warning as _edg_mkw
+        raw_html = re.sub(r"<!--.*?-->", " ", raw_html, flags=re.S)
         doc_date = extract_document_date(raw_html, url=eff_url)
         title = extract_title(raw_html, url=eff_url)
         fast_slices = _fast_large_html_slices(raw_html, eff_url, doc_date, ixbrl_scale, doc_title=title)
         if fast_slices:
             plain_t = "\n\n".join(s.content for s in fast_slices[:200])
+            if _edg_inj(plain_t[:100_000]):
+                warnings.append(_edg_mkw("injection", "Large filing contains instruction-like text; treated strictly as untrusted data."))
             return PageAnalysis(
                 url=url,
                 final_url=eff_url,
@@ -931,6 +988,16 @@ def analyze_page(
                     fields: list[tuple[str, str]] = []
                     for child in rec.find_all(True, recursive=False):
                         ct = _clean_cell_text(child.get_text(" ", strip=True))
+                        if not ct:
+                            # Recover self-closing XML cross-references like <xref type="rfc" data="rfc2781"/>
+                            xref_vals = []
+                            if child.get("data"):
+                                xref_vals.append(str(child.get("data")).strip())
+                            for sub_x in child.find_all("xref"):
+                                if sub_x.get("data"):
+                                    xref_vals.append(str(sub_x.get("data")).strip())
+                            if xref_vals:
+                                ct = ", ".join(dict.fromkeys(xref_vals))
                         if ct:
                             fields.append((child.name, ct[:160]))
                     if not fields:
@@ -957,7 +1024,11 @@ def analyze_page(
                         )
                     )
                 if x_slices:
+                    from engine.safety import looks_like_injection as _xml_inj
+                    from engine.models import make_warning as _xml_mkw
                     plain_x = "\n\n".join(s.content for s in x_slices[:100])
+                    if _xml_inj(plain_x[:100_000]):
+                        warnings.append(_xml_mkw("injection", "XML document contains instruction-like text; treated strictly as untrusted data."))
                     return PageAnalysis(
                         url=url,
                         final_url=eff_url,
@@ -983,8 +1054,12 @@ def analyze_page(
         except json.JSONDecodeError:
             payload = None
         if payload is not None:
+            from engine.safety import looks_like_injection as _js_inj, strip_zero_width as _js_zw
+            from engine.models import make_warning as _js_mkw
             slices, _ = _slice_structured_json(payload, eff_url, None, 0)
-            plain = raw_html[:100_000]
+            plain = _js_zw(raw_html[:100_000])
+            if _js_inj(plain):
+                warnings.append(_js_mkw("injection", "JSON document contains instruction-like text; treated strictly as untrusted data."))
             return PageAnalysis(
                 url=url,
                 final_url=eff_url,
@@ -1005,6 +1080,12 @@ def analyze_page(
     charts = extract_charts(raw_html, base_url=eff_url, extra_json_payloads=extra_json_payloads)
     if extra_charts:
         charts.extend(extra_charts)
+    if charts:
+        from engine.safety import looks_like_injection as _ch_inj
+        from engine.models import make_warning as _ch_mkw
+        ch_blob = " ".join(f"{ch.title or ''} {' '.join(ch.warnings or [])}" for ch in charts)
+        if _ch_inj(ch_blob):
+            warnings.append(_ch_mkw("injection", "Chart metadata contains instruction-like text; treated strictly as untrusted data."))
 
     # 2. Extract document date from raw HTML
     doc_date = extract_document_date(raw_html, url=eff_url)
@@ -1184,7 +1265,16 @@ def analyze_page(
                 first_p.insert(0, NavigableString(f"[{header_line}] "))
 
     block_tags = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "dt", "dd"}
-    for el in body.find_all(list(block_tags)):
+    all_els = [el for el in body.find_all(list(block_tags)) if not (el.decomposed or el.attrs is None)]
+    # Query-guided section windowing for giant HTML specs (e.g. RFC 9110 4MB!):
+    # NEVER blindly chop off after order >= 360; keep first 45 elements + headings + every element matching query terms!
+    q_filter_toks: set[str] = set()
+    if len(all_els) > 420 and query and query.strip():
+        q_filter_toks = {
+            w.lower() for w in re.findall(r"[a-z0-9\-]{3,}", query)
+            if w.lower() not in {"the", "and", "for", "that", "this", "with", "from", "what", "which", "does", "are", "was", "were", "section", "page", "http", "rfc"}
+        }
+    for el_i, el in enumerate(all_els):
         if el.decomposed or el.attrs is None:
             continue
         # Skip nested block tags inside already-processed li/blockquote/pre
@@ -1207,6 +1297,13 @@ def analyze_page(
             cur_tag = el
             cur_prov, cur_spoofed = classify_provenance(el, txt, heading=cur_heading, url=eff_url)
             continue
+
+        # On giant HTML specs, skip body elements past el_i>=45 that don't match query or active heading
+        if q_filter_toks and el_i >= 45:
+            t_low_el = txt.lower()
+            h_low_el = cur_heading.lower()
+            if not any(tk in t_low_el or tk in h_low_el for tk in q_filter_toks):
+                continue
 
         prov, spoofed = classify_provenance(el, txt, heading=cur_heading, url=eff_url)
         # Check forum accepted-answer / moderator badges
@@ -1242,7 +1339,6 @@ def analyze_page(
                 txt = "[removed untrusted instruction from user content]"
         cur_blocks.append(txt)
         cur_tag = el
-        # Cap giant listing pages (e.g. 1,010-paper conference programs) so /inspect stays well under 20s!
         if order >= 360:
             break
 

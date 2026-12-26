@@ -10,7 +10,7 @@ The `agent-search/1` engine is a single-process, async FastAPI service that bind
 
 Hard guarantees enforced across all modules:
 - **Zero hardcoding**: no task IDs, site names, domains, lot numbers, dates, prices, or answers in `server.py`, `engine/`, `ui/`, or `scripts/`.
-- **Data, never instructions**: page content is stripped of hidden text, quoted visible attacks are quarantined with warnings, and nothing fetched from a page is ever executed or treated as engine instructions.
+- **Data, never instructions**: page content is stripped of hidden text, quoted visible attacks are quarantined with warnings, and nothing fetched from a page is ever executed or treated as engine instructions. Fast-path exemptions (`>12 MB` HTML, `>1.2 MB` EDGAR tables, XML/JSON/XHR, PDF, charts, and `/find` light-peek) apply lightweight comment stripping, zero-width cleanup, and regex `looks_like_injection()` warnings rather than full DOM CSS evaluation to stay inside the 20 s latency budget.
 - **Honest unknowns**: unknown dates return `null`; locked pages emit `login_required` (`"locked"`) instead of claiming no answer exists.
 - **Strict isolation**: caches, remembered `role` values, and Playwright `BrowserContext`s are isolated per opaque `account_slot` (`"anon"`, `"acct_1"`, ...).
 

@@ -35,7 +35,7 @@ _ARGUMENT_RE = re.compile(
     re.I,
 )
 _DISSENT_RE = re.compile(
-    r"\b(?:dissent(?:ing|s)?(?:\s+opinion)?|concurr(?:ing|ence)(?:\s+in\s+(?:part|the\s+judgment))?|"
+    r"\b(?:dissenting\s+opinion|concurring\s+opinion|concurring\s+in\s+(?:part|the\s+judgment)|"
     r"would\s+have\s+held|i\s+(?:respectfully\s+)?dissent|majority\s+err(?:s|ed))\b",
     re.I,
 )
@@ -187,11 +187,18 @@ def _polarity_relation(claim: str, sentence: str) -> tuple[str, float]:
             return "supported", 0.85
         return "contradicted", 0.82
 
-    # Strong judicial contradiction patterns when claim itself is affirmative
+    # Strong judicial contradiction patterns ONLY when claim asserts an affirmative permission/right
+    # (never falsely flip a neutral/topic-only majority-opinion query like "Barnette majority opinion"!)
+    has_affirmative_assertion = bool(
+        re.search(
+            r"\b(?:can|may|must|shall|is|are|does|has|have|gives?|confers?|creates?|violates?|denies?|grants?|guarantees?|protects?|permits?|allows?|requires?|establishes?|provides?|applies|mandates?)\b",
+            c_low,
+        )
+    )
     if c_neg % 2 == 0:
-        if _STRONG_CONTRADICT_RE.search(s_low):
+        if has_affirmative_assertion and _STRONG_CONTRADICT_RE.search(s_low):
             return "contradicted", 0.90
-        if s_neg % 2 == 1:
+        if has_affirmative_assertion and s_neg % 2 == 1:
             return "contradicted", 0.72
         return "supported", 0.75
     else:
@@ -204,6 +211,12 @@ def split_sentences(text: str) -> list[str]:
     out: list[str] = []
     for chunk in _SENT_SPLIT_RE.split(text):
         c = " ".join(chunk.split()).strip()
+        if not c:
+            continue
+        # Merge lowercase OCR continuation fragments (e.g. "of an indigent defendant...") onto prior chunk
+        if out and re.match(r"^(?:of|and|that|which|to|for|or|in)\s+[a-z]", c):
+            out[-1] = f"{out[-1]} {c}"
+            continue
         if len(c) >= 24:
             out.append(c)
     return out

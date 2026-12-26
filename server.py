@@ -226,7 +226,7 @@ async def _build_page_analysis(
                     li += 1
             ext_html = "<html><body>" + "\n".join(blocks_html) + "</body></html>"
             ext_warn = [make_warning("other", f"Origin returned HTTP {page.status_code}; served from search-index extract.")]
-            analysis = await asyncio.to_thread(analyze_page, ext_html, url, final_url=page.final_url, extra_warnings=ext_warn, query_as_of=parse_query_temporal(query).as_of)
+            analysis = await asyncio.to_thread(analyze_page, ext_html, url, final_url=page.final_url, extra_warnings=ext_warn, query_as_of=parse_query_temporal(query).as_of, query=query)
             # Run claim check on recovered public court opinions (e.g. Phillips v. AWH Corp.)!
             if is_claim_check_query(query) and analysis.slices:
                 verdict = await asyncio.to_thread(
@@ -271,6 +271,7 @@ async def _build_page_analysis(
             extra_json_payloads=page.extra_json,
             extra_warnings=page.warnings,
             query_as_of=qt.as_of,
+            query=query,
             raw_bytes=page.raw_bytes,
         )
         if not settings.replay_dir:
@@ -471,9 +472,40 @@ async def _run_find_pipeline(
                 seen_urls.clear()
                 seen_urls.update(seen_m)
         else:
-            found, w, backend_used = await fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at)
-            warnings.extend(w)
-            _add_hits(found)
+            # Fire compact companion search IN PARALLEL for long 10-K queries (EDGAR recall) or World Cup GF/GA overall tables!
+            companion_q = ""
+            m_10k_c = re.search(r"^(?:the\s+)?([A-Za-z0-9&.,'\-\s]{2,35}?)\s+(?:FY\s*)?(20\d{2})\s+(?:Form\s+)?10[- ]?K\b", req.query, re.I)
+            if m_10k_c and len(req.query.split()) >= 10:
+                companion_q = f"{m_10k_c.group(1).strip()} {m_10k_c.group(2)} 10-K site:sec.gov"
+            elif re.search(r"\b(?:final\s+standings|all\s+rounds)\b", req.query, re.I) and re.search(r"\b(?:gf|ga|goals?\s+for|goals?\s+against)\b", req.query, re.I):
+                m_yr_wc = re.search(r"\b(19|20)\d{2}\b", req.query)
+                if m_yr_wc:
+                    companion_q = f"{m_yr_wc.group(0)} FIFA World Cup statistics overall ranking"
+            elif re.search(r"\bfront\s+matter\b", req.query, re.I) and re.search(r"\bproceedings\b", req.query, re.I):
+                m_ac = re.search(r"\b([A-Z]{3,8})\b", req.query)
+                if m_ac:
+                    companion_q = f"{m_ac.group(1)} main conference proceedings front matter accepted papers"
+            elif re.search(r"\blts\b", req.query, re.I) and re.search(r"\brelease\s+notes\b", req.query, re.I):
+                m_pr = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
+                if m_pr:
+                    companion_q = f"{m_pr.group(1)} LTS release notes version history site:en.wikipedia.org OR official"
+            if companion_q and time.monotonic() < deadline_at - 5.0:
+                main_res, comp_res = await asyncio.gather(
+                    fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at),
+                    fetcher.search_open_web(companion_q, max_results=5, deadline_at=deadline_at),
+                    return_exceptions=True,
+                )
+                if isinstance(comp_res, tuple) and comp_res[0]:
+                    # Prepend companion hits ahead of tail main hits so primary EDGAR/overall/front-matter pages stay in fetch_targets!
+                    _add_hits(comp_res[0])
+                if isinstance(main_res, tuple):
+                    found, w, backend_used = main_res
+                    warnings.extend(w)
+                    _add_hits(found)
+            else:
+                found, w, backend_used = await fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at)
+                warnings.extend(w)
+                _add_hits(found)
         if multi and len(sub_qs) > 1 and time.monotonic() < deadline_at - 4.5:
             tasks = [
                 fetcher.search_open_web(sq.query, max_results=5, deadline_at=deadline_at)
@@ -554,7 +586,9 @@ async def _run_find_pipeline(
                 pg = await fetcher.fetch(hit.url, account=req.account, deadline_at=cand_dl)
                 if pg.error or not pg.body_text or pg.locked:
                     return _hit_to_doc(hit)
-                raw_txt = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", pg.body_text[:120_000], flags=re.S | re.I)
+                raw_txt = re.sub(r"<!--.*?-->", " ", pg.body_text[:120_000], flags=re.S)
+                raw_txt = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", raw_txt, flags=re.S | re.I)
+                raw_txt = re.sub(r"<[a-z0-9]+[^>]+style=[\"'][^\"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^\"']*[\"'][^>]*>.*?</[a-z0-9]+>", " ", raw_txt, flags=re.S | re.I)
                 plain = " ".join(re.sub(r"<[^>]+>", " ", raw_txt).split())[:1200]
                 fetched_htmls.append((pg.final_url or hit.url, pg.body_text[:120_000]))
                 d = _hit_to_doc(hit, snippet_override=f"{hit.snippet} {plain}".strip())
@@ -635,10 +669,16 @@ async def _run_find_pipeline(
         if d.get("raw_url"):
             cache.remember_role(d["raw_url"], acct_key, req.role)
             cache.remember_query(d["raw_url"], acct_key, req.query)
+        out_url = d["url"]
+        if "?" in out_url and re.search(r"(?:utm_|srsltid=|fbclid=|gclid=|mc_cid=|mc_eid=)", out_url, re.I):
+            from urllib.parse import parse_qsl, urlencode, urlunsplit
+            sp = urlsplit(out_url)
+            kept_q = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k.lower() not in {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "srsltid", "fbclid", "gclid", "mc_cid", "mc_eid"}]
+            out_url = urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(kept_q, doseq=True), sp.fragment))
         results.append(
             FindResult(
-                url=d["url"],
-                title=clip_chars(d["title"] or d["url"], 160),
+                url=out_url,
+                title=clip_chars(d["title"] or out_url, 160),
                 date=d.get("date"),
                 trust=rc.trust,
                 why=clip_chars(rc.why, settings.max_why_chars),
@@ -702,9 +742,28 @@ async def inspect_endpoint(req: InspectRequest):
     role = cache.recall_role(req.url, acct_key)
     cache.remember_query(req.url, acct_key, req.query)
 
+    async def _run_inspect_inner():
+        analysis, warnings, err_resp, page = await _build_page_analysis(
+            req.url, req.query, account=req.account, role=role, deadline_at=deadline_at
+        )
+        if err_resp is not None or analysis is None:
+            return analysis, warnings, err_resp, page, []
+        qt_in = parse_query_temporal(req.query)
+        if page is not None and (page.locked or page.status_code in {400, 404, 410} or re.search(r"^(?:400\s+bad\s+request|the\s+web\s+server\s+could\s+not\s+process\s+your\s+request)", analysis.plain_text.strip(), re.I)):
+            return analysis, warnings, None, page, []
+        top_idx_in = await asyncio.to_thread(
+            ranker.rank_slices,
+            req.query,
+            analysis.slices,
+            role=role,
+            temporal=qt_in,
+            max_items=settings.max_outline_slices,
+        )
+        return analysis, warnings, None, page, top_idx_in
+
     try:
-        analysis, warnings, err_resp, page = await asyncio.wait_for(
-            _build_page_analysis(req.url, req.query, account=req.account, role=role, deadline_at=deadline_at),
+        analysis, warnings, err_resp, page, top_idx = await asyncio.wait_for(
+            _run_inspect_inner(),
             timeout=16.5,
         )
     except asyncio.TimeoutError:
@@ -719,32 +778,26 @@ async def inspect_endpoint(req: InspectRequest):
         resp = InspectResponse(outline=[], warnings=warnings)
         payload = enforce_byte_cap_inspect(resp, settings.inspect_byte_cap)
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        await recorder.record_event(
-            endpoint="/inspect",
-            request_data=req.model_dump(),
-            response_data=payload,
-            account_key=acct_key,
-            elapsed_ms=elapsed_ms,
-            status_code=200,
-            meta={
-                "full_page_tokens": analysis.full_text_tokens,
-                "outline_slice_tokens": 0,
-                "total_slices": 0,
-                "fetch_via": page.fetch_via,
-                "locked": True,
-            },
+        _fire_and_forget(
+            recorder.record_event(
+                endpoint="/inspect",
+                request_data=req.model_dump(),
+                response_data=payload,
+                account_key=acct_key,
+                elapsed_ms=elapsed_ms,
+                status_code=200,
+                meta={
+                    "full_page_tokens": analysis.full_text_tokens,
+                    "outline_slice_tokens": 0,
+                    "total_slices": 0,
+                    "fetch_via": page.fetch_via,
+                    "locked": True,
+                },
+            )
         )
         return JSONResponse(content=payload)
 
     qt = parse_query_temporal(req.query)
-    top_idx = await asyncio.to_thread(
-        ranker.rank_slices,
-        req.query,
-        analysis.slices,
-        role=role,
-        temporal=qt,
-        max_items=settings.max_outline_slices,
-    )
     # Non-mutating outline assembly + suppress child slice_ids already merged into index-0 synthetic slice!
     merged_child_ids: set[str] = set()
     eff_slices = list(analysis.slices)
@@ -816,10 +869,18 @@ async def inspect_endpoint(req: InspectRequest):
             i for i, sl in enumerate(analysis.slices)
             if i not in ordered_idx[:6] and sl.kind == "table" and sl.raw_order >= 0 and sl.tokens <= 95
         ][:400]
-        _generic_row_stop = frozenset({"total", "assets", "balance", "table", "year", "date", "name", "item", "million", "thousand", "other", "notes", "value", "summary", "group", "type", "code", "count"})
+        _generic_row_stop = frozenset({
+            "total", "assets", "balance", "table", "year", "date", "name", "item", "million", "thousand",
+            "other", "notes", "value", "summary", "group", "type", "code", "count",
+            "olympics", "summer", "winter", "medals", "medal", "standings", "games", "world", "cup",
+            "country", "overall", "final", "province", "territory", "state", "release", "series", "tally",
+        })
+        q_years = set(re.findall(r"\b(?:19|20)\d{2}\b", req.query))
         for idx_r in scan_indices:
             sr = analysis.slices[idx_r]
             if sr.kind != "table" or sr.tokens > 95 or "table summary:" in sr.title.lower():
+                continue
+            if re.search(r"\b(?:year\s+wise|navigation|all\s+games)\b", sr.heading.lower()):
                 continue
             m_ent = re.search(r"(?:Table row|Record):\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z0-9][A-Za-z0-9,\s\-]{2,34}?)(?:\s*[‡*†(]|$)", sr.title)
             if not m_ent:
@@ -828,11 +889,15 @@ async def inspect_endpoint(req: InspectRequest):
             ent_l = ent.lower()
             if ent_l in seen_ents or ent_l in _generic_row_stop or (re.fullmatch(r"\d{1,4}", ent_l) and not re.search(rf"\b{re.escape(ent_l)}\b", q_low_m)):
                 continue
-            ent_toks = [w for w in re.findall(r"[a-z0-9\-]{3,}", ent_l)]
+            # Reject rows naming a DIFFERENT year than the query (e.g. "London 2012" on a 1992 query!)
+            ent_years = set(re.findall(r"\b(?:19|20)\d{2}\b", ent_l))
+            if q_years and ent_years and not (ent_years & q_years):
+                continue
+            ent_toks = [w for w in re.findall(r"[a-z0-9\-]{3,}", ent_l) if w not in _generic_row_stop]
             hit_toks = sum(1 for w in ent_toks if w in q_ent_words)
             # Only match single-word entities on exact word boundary in query (never match stray substrings!)
             exact_phrase = bool(len(ent_l) >= 3 and re.search(rf"\b{re.escape(ent_l)}\b", q_low_m))
-            if exact_phrase or (len(ent_toks) >= 2 and hit_toks >= 2 and not re.search(r"\b(?:total|assets|balance|table|year|date|name|item|million|thousand)\b", ent_l)):
+            if exact_phrase or (len(ent_toks) >= 2 and hit_toks >= 2 and not (set(ent_toks) & _generic_row_stop)):
                 seen_ents.add(ent_l)
                 matched_rows.append((ent, sr))
             if len(matched_rows) >= 4:

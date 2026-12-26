@@ -234,9 +234,9 @@ class WatchStore:
         """Return a concise change summary if this (url, account) was seen before and changed."""
         self._load()
         key = f"{account_key}|{canonicalize_url(url)}"
-        # Strip script/style/noscript/template before visible-text hashing to avoid JS churn false positives
+        # Strip script/style/noscript/template + nav/aside/footer chrome before visible-text hashing to avoid sidebar churn
         cleaned = re.sub(
-            r"<(?:script|style|noscript|template)[^>]*>.*?</(?:script|style|noscript|template)>",
+            r"<(?:script|style|noscript|template|nav|aside|footer)[^>]*>.*?</(?:script|style|noscript|template|nav|aside|footer)>",
             " ",
             body_text[:150_000],
             flags=re.S | re.I,

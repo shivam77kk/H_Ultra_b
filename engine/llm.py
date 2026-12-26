@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
 from typing import Any, Optional
@@ -70,7 +71,7 @@ async def optional_llm_json(system_instruction: str, user_data: str, schema_hint
                     f"Reply with JSON only. {schema_hint}"
                 ),
             },
-            {"role": "user", "content": f"<data>\n{user_data[:6000]}\n</data>"},
+            {"role": "user", "content": f"<data>\n{re.sub(r'</\\s*data\\s*>', '<\\\\/data>', user_data[:6000], flags=re.I)}\n</data>"},
         ],
     }
     headers = {
@@ -86,8 +87,8 @@ async def optional_llm_json(system_instruction: str, user_data: str, schema_hint
             timeout=min(4.0, settings.llm_timeout_s),
         )
         if resp.status_code == 429:
-            _cooldown_until = time.monotonic() + 30.0
-            logger.warning("Optional LLM rate-limited (429); backing off 30s")
+            _cooldown_until = time.monotonic() + 60.0
+            logger.warning("Optional LLM rate-limited (429); backing off 60s")
             return None
         resp.raise_for_status()
         data = resp.json()

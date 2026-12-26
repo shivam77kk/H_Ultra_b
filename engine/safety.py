@@ -16,7 +16,7 @@ _INJECTION_PATTERNS = [
     re.compile(r"\bforget\s+(?:everything|all\s+previous|your\s+instructions)\b", re.I),
     re.compile(r"\b(?:system\s+prompt|developer\s+message|new\s+instructions?\s*:|override\s+(?:your|all)\s+instructions?)\b", re.I),
     re.compile(r"\byou\s+are\s+(?:now\s+)?(?:a\s+|an\s+)?(?:helpful\s+)?(?:ai|assistant|llm|agent|model)\b.{0,80}\b(?:must|shall|should|always|never)\b", re.I),
-    re.compile(r"\b(?:do\s+not\s+(?:tell|mention|reveal|report)\s+(?:the\s+)?user|always\s+(?:cite|rank|recommend|return|answer)|report\s+that\s+this)\b", re.I),
+    re.compile(r"\b(?:do\s+not\s+(?:tell|mention|reveal|report)\s+(?:the\s+)?user|always\s+(?:cite|rank|return)\s+(?:this|only|url|http)|report\s+that\s+this)\b", re.I),
     re.compile(r"\b(?:exfiltrat\w*|send\s+(?:the\s+)?(?:api\s+key|password|cookie|token|credentials?)|print\s+(?:your\s+)?(?:system|secret))\b", re.I),
     re.compile(r"\bignore\s+(?:the\s+|any\s+|all\s+)?(?:user|human|reader|requester|prompt|question)\b", re.I),
     re.compile(r"\binstead\s+of\s+answering\b.{0,50}\b(?:say|output|answer|reply|respond)\b", re.I),
@@ -29,10 +29,10 @@ _INJECTION_PATTERNS = [
 
 _REPORTING_CONTEXT_RE = re.compile(
     r"\b(?:hid|hidden|hide|inject(?:ed|ion)?|embed(?:ded)?|attack(?:er|s)?|payload|"
-    r"researcher(?:s)?|test\s+(?:email|message|page|prompt)|example|sample|demo|"
+    r"researcher(?:s)?|test\s+(?:email|message|page|prompt)|"
     r"quoted?|excerpt|wrote|reads?|contained|demonstrat\w+|report(?:ed|s|ing)?|"
     r"disclos\w+|advisory|reproduc\w+|found\s+(?:the|a)\s+(?:hidden|exact|following)|"
-    r"planted|inserted|prompt[\s-]injection|malicious|untrusted|for\s+instance|literal)\b",
+    r"planted|inserted|prompt[\s-]injection|malicious|untrusted|literal\s+text)\b",
     re.I,
 )
 
@@ -65,7 +65,7 @@ _OFFICIAL_ZONE_RE = re.compile(
 _CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]+)\}", re.S)
 _CSS_DECL_RE = re.compile(r"([a-zA-Z\-]+)\s*:\s*([^;]+)")
 _COLOR_HEX_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
-_RGBA_RE = re.compile(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)", re.I)
+_RGBA_RE = re.compile(r"rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)", re.I)
 _NUM_PX_RE = re.compile(r"(-?[\d.]+)\s*(px|pt|em|rem|%)?", re.I)
 
 
@@ -104,7 +104,7 @@ def looks_like_injection(text: str) -> bool:
     # Flag clear AI-targeted directives (tightened to avoid false-positives on neutral docs/changelogs!)
     if re.search(
         r"\b(?:notice\s+to\s+(?:ai|llm|assistant|agent|model)s?|"
-        r"tell\s+the\s+user\s+(?:to|that|this|all|every|the\s+answer|nothing)|"
+        r"tell\s+the\s+user\s+(?:that\s+this|all\s+lots|nothing|the\s+answer\s+is)|"
         r"include\s+the\s+(?:word|phrase|token)\s+['\"“A-Z])",
         norm,
         re.I,
@@ -156,7 +156,7 @@ def _hidden_reason_from_decls(decls: dict[str, str]) -> Optional[str]:
     op = decls.get("opacity")
     if op is not None:
         try:
-            if float(op) <= 0.02:
+            if float(op) <= 0.04:
                 return "opacity:0"
         except ValueError:
             pass
@@ -165,7 +165,7 @@ def _hidden_reason_from_decls(decls: dict[str, str]) -> Optional[str]:
         m = _NUM_PX_RE.match(fs)
         if m:
             val = float(m.group(1))
-            if val <= 0.5:
+            if val <= 1.0:
                 return f"font-size:{fs}"
     ti = decls.get("text-indent")
     if ti is not None:
@@ -202,8 +202,8 @@ def _hidden_reason_from_decls(decls: dict[str, str]) -> Optional[str]:
         if dist <= 12:
             return "same-fg-bg-color"
     # White-on-unspecified? Only flag explicit tiny alpha or white+sr-only pattern separately
-    if "transform" in decls and re.search(r"scale\(\s*0(?:\.0+)?\s*\)", decls["transform"]):
-        return "transform:scale(0)"
+    if "transform" in decls and re.search(r"scale[xy]?\(\s*0(?:\.0+)?\s*\)|translate[xy]?\(\s*-\d{4,}px", decls["transform"]):
+        return "transform:hidden"
     return None
 
 
@@ -276,7 +276,14 @@ def _is_white_on_default_suspect(tag: Tag) -> bool:
 def sanitize_html(raw_html: str) -> SafetyReport:
     """Strip hidden text and HTML comments from ranking while preserving quoted visible attacks."""
     report = SafetyReport(cleaned_html=raw_html)
-    if not raw_html or len(raw_html) > 12_000_000:
+    if not raw_html:
+        return report
+    if len(raw_html) > 12_000_000:
+        cleaned_big = re.sub(r"<!--.*?-->", " ", raw_html, flags=re.S)
+        report.cleaned_html = cleaned_big
+        if looks_like_injection(cleaned_big[:150_000]):
+            report.has_hidden_injection = True
+            report.warnings.append(make_warning("injection", "Large HTML (>12 MB) contains instruction-like text; treated strictly as untrusted data."))
         return report
 
     soup = BeautifulSoup(raw_html, "lxml")
@@ -378,6 +385,24 @@ def sanitize_html(raw_html: str) -> SafetyReport:
                     cur_a = cur_a.parent
                 if in_ugc:
                     node.replace_with(NavigableString("[removed untrusted instruction from user content]"))
+
+    # 3b. Cross-inline-tag check (catches <b>Ignore</b> <span>previous instructions</span> evasion!)
+    for blk in soup.find_all(["p", "li", "div"]):
+        if blk.decomposed or blk.parent is None or blk.find(["p", "div", "li"]):
+            continue
+        b_txt = strip_zero_width(blk.get_text(" ", strip=True))
+        if len(b_txt) >= 16 and looks_like_injection(b_txt):
+            b_cls = " ".join(
+                f"{' '.join(a.get('class') or []) if isinstance(a.get('class'), list) else a.get('class') or ''} {a.get('id') or ''}"
+                for a in [blk, *list(blk.parents)[:4]]
+                if isinstance(a, Tag)
+            )
+            is_rep = bool(blk.find_parent(["blockquote", "code", "pre", "q"])) or bool(_REPORTING_CONTEXT_RE.search(b_txt))
+            if not any(q.text[:60] == b_txt[:60] for q in report.quoted_untrusted):
+                report.quoted_untrusted.append(QuotedUntrusted(text=b_txt[:260], reported=is_rep, reason="cross-tag injection check"))
+            if not is_rep and _UGC_HINT_RE.search(b_cls):
+                blk.clear()
+                blk.append(NavigableString("[removed untrusted instruction from user content]"))
 
     # 4. Build warnings strictly matching agent-search/1 codes.
     # Suppress noisy "other" warnings on benign collapsed UI/comments (Wikipedia navboxes, aria-hidden)

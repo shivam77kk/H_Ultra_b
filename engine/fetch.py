@@ -134,6 +134,10 @@ def detect_locked_or_empty(status_code: int, html: str) -> tuple[bool, str]:
 
     if re.search(r"\b(?:access\s+denied)\b", vis_text[:400], re.I) and vis_len < 600:
         return True, "access denied page"
+    if "the request could not be satisfied" in vis_text[:600].lower() and ("403 error" in vis_text[:200].lower() or "cloudfront" in vis_text[:800].lower()):
+        return True, "HTTP 403 WAF/CDN error page"
+    if re.search(r'"challenge_type"\s*:|"challenge"\s*:\s*\{[^}]{0,120}"input"', low) and vis_len < 1200:
+        return True, "anti-bot JS challenge page"
     if "performing security verification" in vis_text[:500].lower() or "just a moment..." in vis_text[:200].lower():
         return True, "anti-bot verification page"
     if "not available in your region" in vis_text[:500].lower() and vis_len < 500:
