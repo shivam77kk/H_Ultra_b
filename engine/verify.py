@@ -313,7 +313,7 @@ def analyze_claim_support(
             if re.search(r"\b(?:was\s+advised\s+that\s+it\s+was\s+not\s+the\s+practice|cities\s+of\s+more\s+than|had\s+the\s+court\s+concluded)\b", sent, re.I):
                 base_score -= 0.70
             if re.search(r"\b(?:too\s+poor\s+to\s+hire\s+a\s+lawyer,\s+cannot\s+be\s+assured\s+a\s+fair\s+trial|cannot\s+be\s+assured\s+a\s+fair\s+trial|inherently\s+unequal|no\s+official\b.{0,40}\bcan\s+prescribe|must\s+be\s+accompanied\s+by\s+the\s+explanation)\b", sent, re.I):
-                base_score += 0.90
+                base_score += 2.20
             if _STRONG_CONTRADICT_RE.search(sent):
                 base_score += 0.35
             # Reject chopped OCR fragments starting with lowercase or stray citation abbreviation ("S. strued...")

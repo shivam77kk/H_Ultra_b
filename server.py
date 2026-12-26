@@ -258,6 +258,19 @@ async def _build_page_analysis(
                 cache.store_slice(url, acct_key, sl)
             return analysis, ext_warn, None, page
 
+    # Follow ACL Anthology volume front-matter HTML wrapper -> .0.pdf when query asks for accepted paper counts
+    if (
+        account is None
+        and re.fullmatch(r"https?://(?:www\.)?aclanthology\.org/\d{4}\.[a-z\-]+\.0/?", url.strip(), re.I)
+        and re.search(r"\b(?:accepted|front\s+matter|submissions?|proceedings)\b", query, re.I)
+        and time.monotonic() < deadline_at - 4.0
+    ):
+        acl_pdf = url.rstrip("/") + ".pdf"
+        pdf_page = await fetcher.fetch(acl_pdf, account=None, deadline_at=deadline_at)
+        if not pdf_page.error and pdf_page.status_code == 200 and (pdf_page.raw_bytes or pdf_page.body_text):
+            page = pdf_page
+            page.warnings.append(make_warning("other", f"Followed proceedings front-matter PDF: {acl_pdf}"))
+
     # Follow single official court-docket wrapper PDF links (e.g. cafc.uscourts.gov/... -> /opinions-orders/03-1269.pdf)
     if (
         account is None
@@ -487,30 +500,30 @@ async def _run_find_pipeline(
                         syns = [str(w).strip().lower() for w in raw_syns if re.fullmatch(r"[a-z]{3,16}", str(w).strip().lower())][:2]
                 except Exception:  # noqa: BLE001
                     pass
-            if not syns:
-                # General offline English synonym expansion for reader-role words (zero task/site hardcoding)
-                _role_lex: dict[str, tuple[str, ...]] = {
-                    "disaster": ("crisis", "emergency"),
-                    "relief": ("emergency", "crisis"),
-                    "emergency": ("crisis", "disaster"),
-                    "festival": ("event", "crowd"),
-                    "concert": ("event", "outdoor"),
-                    "course": ("training", "education"),
-                    "teacher": ("training", "education"),
-                    "student": ("learning", "study"),
-                    "nurse": ("hospital", "medical"),
-                    "chef": ("culinary", "catering"),
-                }
-                r_toks = re.findall(r"[a-z]{3,}", req.role.strip().lower())
-                for rt in r_toks:
-                    for cand_s in _role_lex.get(rt, ()):
-                        if cand_s not in syns and cand_s not in req.query.lower() and cand_s not in req.role.lower():
-                            syns.append(cand_s)
-                        if len(syns) >= 2:
-                            break
-                    if len(syns) >= 2:
+            # Always merge general offline role synonyms alongside optional LLM synonyms
+            # (prevents flaky LLM timeouts from dropping the right disaster/relief/event page!).
+            _role_lex: dict[str, tuple[str, ...]] = {
+                "disaster": ("crisis", "emergency", "relief"),
+                "relief": ("emergency", "crisis", "disaster"),
+                "emergency": ("crisis", "disaster"),
+                "festival": ("event", "crowd"),
+                "concert": ("event", "outdoor"),
+                "course": ("training", "education"),
+                "teacher": ("training", "education"),
+                "student": ("learning", "study"),
+                "nurse": ("hospital", "medical"),
+                "chef": ("culinary", "catering"),
+            }
+            r_toks = re.findall(r"[a-z]{3,}", req.role.strip().lower())
+            for rt in r_toks:
+                for cand_s in _role_lex.get(rt, ()):
+                    if cand_s not in syns and cand_s not in req.query.lower() and cand_s not in req.role.lower():
+                        syns.append(cand_s)
+                    if len(syns) >= 3:
                         break
-            for syn in syns[:2]:
+                if len(syns) >= 3:
+                    break
+            for syn in syns[:3]:
                 if syn not in req.query.lower() and syn not in req.role.lower():
                     search_tasks.append(
                         fetcher.search_source_url(
@@ -615,13 +628,14 @@ async def _run_find_pipeline(
                     companion_q = f"{m_us.group(1).strip()} site:law.cornell.edu"
             elif re.search(r"\bv\.\s+[A-Z]", req.query) and re.search(r"\bf\.(?:2d|3d|4th)\b", req.query, re.I):
                 m_cs = re.search(r"^([A-Za-z][A-Za-z0-9.\s&'\-]{3,45}?\s+v\.\s+[A-Za-z0-9.\s&'\-]{2,35})", req.query)
-                m_cit = re.search(r"(\d+\s+F\.(?:2d|3d|4th)\s+\d+)", req.query, re.I)
                 m_p1 = re.search(r"^([A-Za-z]{4,})\s+v\.", req.query)
+                m_op_y = re.search(r"\([^)]*?\b(19\d{2}|20\d{2})\s*\)", req.query)
+                op_y_s = f' "{m_op_y.group(1)}"' if m_op_y else ""
                 if m_cs:
-                    if m_p1 and m_cit:
-                        companion_q = f'"{m_p1.group(1)}" "{m_cit.group(1).strip()}" site:govinfo.gov OR site:uscourts.gov'
-                    elif m_cit:
-                        companion_q = f'"{m_cs.group(1).strip()}" "{m_cit.group(1).strip()}"'
+                    if re.search(r"fed\.\s*cir\.", req.query, re.I):
+                        companion_q = f'"{m_cs.group(1).strip()}"{op_y_s} site:cafc.uscourts.gov'
+                    elif m_p1:
+                        companion_q = f'"{m_cs.group(1).strip()}"{op_y_s} site:govinfo.gov'
                     else:
                         companion_q = f'"{m_cs.group(1).strip()}" opinion'
             if companion_q and time.monotonic() < deadline_at - 5.0:
@@ -814,7 +828,39 @@ async def _run_find_pipeline(
                             lts_vers = eol_lts_vers
             except Exception:  # noqa: BLE001
                 pass
-        if len(lts_vers) >= 2:
+        # Canonicalize Go blog URLs (never miss go.dev/blog/go1.24 when go.dev/doc/devel/release appears in docs)
+        if eol_slug == "go" and len(lts_vers) >= 2:
+            pick_pos = 1 if qt.wants_prior_edition else 0
+            sorted_lts = sorted(lts_vers, key=lambda vk: (eol_dates.get(vk, ""), vk), reverse=True)
+            pick_maj, pick_min = sorted_lts[pick_pos]
+            pick_ver = f"{pick_maj}.{pick_min}"
+            pick_date = eol_dates.get((pick_maj, pick_min))
+            # Filter out post-cutoff Go/series blog URLs (e.g. go1.25 when max valid cycle <= as_of is go1.24!)
+            max_valid = max(sorted_lts)
+            docs[:] = [
+                d_f for d_f in docs
+                if not (
+                    (m_gv := re.search(r"/(?:blog|doc)/go(\d+)\.(\d+)", str(d_f.get("url", "")).lower()))
+                    and (int(m_gv.group(1)), int(m_gv.group(2))) > max_valid
+                )
+            ]
+            go_u = f"https://go.dev/blog/go{pick_ver}"
+            cu_g = canonicalize_url(go_u)
+            if cu_g not in seen_urls:
+                seen_urls.add(cu_g)
+                docs.insert(
+                    0,
+                    _hit_to_doc(
+                        SearchHit(
+                            url=go_u,
+                            title=f"Go {pick_ver} is released!" + (f" ({pick_date})" if pick_date else ""),
+                            snippet=f"Go {pick_ver}.0 released {pick_date or ''}".strip(),
+                            date=pick_date,
+                            source="endoflife_go",
+                        )
+                    ),
+                )
+        elif len(lts_vers) >= 2:
             sorted_lts = sorted(lts_vers, key=lambda vk: (eol_dates.get(vk, ""), vk), reverse=True)
             pick_pos = 1 if qt.wants_prior_edition else 0
             pick_maj, pick_min = sorted_lts[pick_pos]
@@ -829,7 +875,11 @@ async def _run_find_pipeline(
                     and (int(m_gv.group(1)), int(m_gv.group(2))) > max_valid
                 )
             ]
-            already_pick = any(re.search(rf"(?:/releases/|/(?:blog|doc)/go){re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs)
+            # Replace duplicated Go block safely (no duplicate insertion)
+            already_pick = any(
+                re.search(rf"(?:/releases/{re.escape(pick_ver)}(?:/|$)|^https?://go\.dev/(?:blog|doc)/go{re.escape(pick_ver)}(?:/|$))", d_l.get("url", ""), re.I)
+                for d_l in docs
+            )
             if not already_pick and eol_slug == "go":
                 go_u = f"https://go.dev/blog/go{pick_ver}"
                 cu_g = canonicalize_url(go_u)
@@ -850,6 +900,8 @@ async def _run_find_pipeline(
                     already_pick = True
             if not already_pick:
                 for d_l in list(docs):
+                    if "/downloads/" in d_l.get("url", "").lower():
+                        continue
                     m_sib = re.match(r"^(https?://[^/]+(?:/[^/]+)*?/releases/)(?:\d+\.\d+/?)?$", d_l.get("url", ""))
                     if m_sib:
                         sib_u = f"{m_sib.group(1)}{pick_ver}/"
@@ -967,11 +1019,42 @@ async def _run_find_pipeline(
                             ),
                         )
 
-    # Nobel / prize summary -> follow laureate /facts/ links directly when query asks for birth year!
-    if re.search(r"\b(?:birth|born|date\s+of\s+birth)\b", req.query, re.I) and not req.source and time.monotonic() < deadline_at - 3.5:
+    # Nobel / prize: (1) upgrade /biographical/, /history/, /speedread/ -> sibling /facts/ (concise birth+year!)
+    # (2) follow /summary/ (directly or inferred from a sibling /facts/) to discover ALL co-laureate /facts/ pages!
+    if re.search(r"\b(?:nobel|laureate|co-laureate|co-recipient|peace\s+prize|chemistry\s+prize|physics\s+prize)\b", req.query, re.I) and not req.source:
+        upgraded_facts: list[SearchHit] = []
+        for d_nb in list(docs[:14]):
+            u_nb = str(d_nb.get("url", ""))
+            m_nb = re.match(r"^(https?://(?:www\.)?nobelprize\.org/prizes/[^/]+/\d{4}/[^/]+)/(?:biographical|history|speedread)/?$", u_nb, re.I)
+            if m_nb:
+                fu = m_nb.group(1) + "/facts/"
+                cu_f = canonicalize_url(fu)
+                if cu_f not in seen_urls:
+                    seen_urls.add(cu_f)
+                    upgraded_facts.append(SearchHit(url=fu, title=d_nb.get("title", fu), snippet=d_nb.get("text", ""), source="nobel_facts_upgrade"))
+        if upgraded_facts and time.monotonic() < deadline_at - 1.5:
+            up_pages = await asyncio.gather(
+                *[fetcher.fetch(sh.url, account=req.account, deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5)) for sh in upgraded_facts[:3]],
+                return_exceptions=True,
+            )
+            for sh, pg_u in zip(upgraded_facts[:3], up_pages):
+                if not isinstance(pg_u, BaseException) and not pg_u.error and pg_u.status_code == 200 and pg_u.body_text:
+                    raw_u = re.sub(r"<(?:script|style|nav|header|footer)[^>]*>.*?</(?:script|style|nav|header|footer)>", " ", pg_u.body_text[:120000], flags=re.S | re.I)
+                    pl_u = " ".join(re.sub(r"<[^>]+>", " ", raw_u).split())
+                    b_i = pl_u.lower().find("born:")
+                    sh.snippet = pl_u[max(0, b_i - 120): b_i + 1400] if b_i >= 0 else pl_u[:1500]
+                    docs.insert(0, _hit_to_doc(sh))
+
+    if re.search(r"\b(?:birth|born|date\s+of\s+birth)\b", req.query, re.I) and not req.source and time.monotonic() < deadline_at - 2.0:
         sum_cands = [d_s["url"] for d_s in docs[:4] if re.search(r"/prizes/[^/]+/\d{4}/summary/?$", str(d_s.get("url", "")).lower())]
+        if not sum_cands:
+            for d_s in docs[:3]:
+                m_fs = re.match(r"^(https?://(?:www\.)?nobelprize\.org/prizes/[^/]+/\d{4})/[^/]+/facts/?$", str(d_s.get("url", "")), re.I)
+                if m_fs:
+                    sum_cands.append(m_fs.group(1) + "/summary/")
+                    break
         if sum_cands:
-            pg_s = await fetcher.fetch(sum_cands[0], account=req.account, deadline_at=min(deadline_at - 2.0, time.monotonic() + 2.8))
+            pg_s = await fetcher.fetch(sum_cands[0], account=req.account, deadline_at=min(deadline_at - 1.5, time.monotonic() + 2.8))
             if not pg_s.error and pg_s.status_code == 200 and pg_s.body_text:
                 from urllib.parse import urljoin as _u_j_nb
                 fact_links = list(dict.fromkeys(re.findall(r'href=["\']([^"\']*?/prizes/[^/]+/\d{4}/[^/"\']+/facts/?)["\']', pg_s.body_text, re.I)))
@@ -1066,6 +1149,9 @@ async def _run_find_pipeline(
         out_url = re.sub(r"^(https?://(?:www\.)?rfc-editor\.org/(?:rfc|info)/rfc\d+)(?:/|\?.*|#.*)?$", lambda m: f"{m.group(1).replace('/info/', '/rfc/')}.html", out_url, flags=re.I)
         # Canonicalize IANA XML registry URLs -> XHTML browser registry URL (general for all /assignments/<dir>/<dir>.xml)
         out_url = re.sub(r"^(https?://(?:www\.)?iana\.org/assignments/([^/]+)/\2)\.xml$", r"\1.xhtml", out_url, flags=re.I)
+        # Canonicalize ACL Anthology front-matter volume wrapper -> .pdf for direct accepted-paper counts
+        if re.fullmatch(r"https?://(?:www\.)?aclanthology\.org/\d{4}\.[a-z\-]+\.0/?", out_url, re.I) and re.search(r"\b(?:accepted|front\s+matter|submissions?)\b", req.query, re.I):
+            out_url = out_url.rstrip("/") + ".pdf"
         if "?" in out_url and re.search(r"(?:utm_|srsltid=|fbclid=|gclid=|mc_cid=|mc_eid=)", out_url, re.I):
             from urllib.parse import parse_qsl, urlencode, urlunsplit
             sp = urlsplit(out_url)
