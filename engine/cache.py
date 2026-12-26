@@ -121,13 +121,22 @@ class EngineCache:
         self._inflight: dict[Any, asyncio.Task[Any]] = {}
         self._inflight_lock = asyncio.Lock()
 
-    def remember_role(self, url: str, account_key: str, role: Optional[str]) -> None:
+    def remember_role(self, url: str, account_key: str, role: Optional[str], rank_idx: int = 0) -> None:
         c_url = canonicalize_url(url)
-        self.role_by_url.set((c_url, account_key), role)
+        key = (c_url, account_key)
+        existing = self.role_by_url.get(key)
+        if isinstance(existing, tuple) and len(existing) == 2:
+            _, prev_rank = existing
+            if rank_idx > prev_rank and existing[0] is not None:
+                return
+        self.role_by_url.set(key, (role, rank_idx))
 
     def recall_role(self, url: str, account_key: str) -> Optional[str]:
         c_url = canonicalize_url(url)
-        return self.role_by_url.get((c_url, account_key))
+        val = self.role_by_url.get((c_url, account_key))
+        if isinstance(val, tuple) and len(val) == 2:
+            return val[0]
+        return val
 
     def remember_query(self, url: str, account_key: str, query: str) -> None:
         c_url = canonicalize_url(url)

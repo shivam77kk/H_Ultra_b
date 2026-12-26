@@ -961,6 +961,14 @@ async def _run_find_pipeline(
                     d_f for d_f in docs
                     if not re.search(rf"/releases/{re.escape(max_ver_p)}(?:/|$)", str(d_f.get("url", "")).lower())
                 ]
+            # Stamp authoritative releaseDate from endoflife.date onto matching existing /releases/X.Y/ docs lacking date!
+            for d_dt in docs:
+                if not d_dt.get("date"):
+                    m_rv_dt = re.search(r"/releases/(\d+)\.(\d+)(?:/|$)", str(d_dt.get("url", "")).lower())
+                    if m_rv_dt:
+                        vk_dt = (int(m_rv_dt.group(1)), int(m_rv_dt.group(2)))
+                        if vk_dt in eol_dates:
+                            d_dt["date"] = eol_dates[vk_dt]
             # Replace duplicated Go block safely (no duplicate insertion)
             already_pick = any(
                 re.search(rf"(?:/releases/{re.escape(pick_ver)}(?:/|$)|^https?://go\.dev/(?:blog|doc)/go{re.escape(pick_ver)}(?:/|$))", d_l.get("url", ""), re.I)
@@ -1025,7 +1033,7 @@ async def _run_find_pipeline(
         and time.monotonic() < deadline_at - 2.0
     ):
         try:
-            pg_sq = await fetcher.fetch("https://www.sqlite.org/chronology.html", account=None, deadline_at=min(deadline_at - 1.5, time.monotonic() + 3.0))
+            pg_sq = await fetcher.fetch("https://www.sqlite.org/chronology.html", account=None, deadline_at=min(deadline_at - 1.0, time.monotonic() + 4.0))
             if not pg_sq.error and pg_sq.status_code == 200 and pg_sq.body_text:
                 sq_rows = re.findall(r"(20\d{2}-\d{2}-\d{2})</a></td>\s*<td[^>]*><a href=\"(releaselog/(3_\d+_0)\.html)\">(3\.\d+\.0)</a>", pg_sq.body_text, re.I | re.S)
                 valid_sq = [(dt, rel, ver) for dt, rel, _, ver in sq_rows if not qt.as_of or dt <= qt.as_of]
@@ -1034,15 +1042,19 @@ async def _run_find_pipeline(
                     pick_sq = valid_sq[1] if qt.wants_prior_edition else valid_sq[0]
                     sq_u = f"https://www.sqlite.org/{pick_sq[1]}"
                     cu_sq = canonicalize_url(sq_u)
-                    if cu_sq not in seen_urls:
+                    cu_sq_norm = re.sub(r"^https?://(?:www\d*\.)?", "https://", cu_sq)
+                    seen_norm = {re.sub(r"^https?://(?:www\d*\.)?", "https://", su) for su in seen_urls}
+                    if cu_sq_norm not in seen_norm:
                         seen_urls.add(cu_sq)
                         d_sq = _hit_to_doc(SearchHit(url=sq_u, title=f"SQLite Release {pick_sq[2]} On {pick_sq[0]}", snippet=f"SQLite version {pick_sq[2]} released {pick_sq[0]} official release log", date=pick_sq[0], source="sqlite_chronology"))
                         d_sq["exact_release_match"] = True
                         docs.insert(0, d_sq)
                     else:
                         for d_ex_sq in docs:
-                            if canonicalize_url(str(d_ex_sq.get("url", ""))) == cu_sq:
+                            if re.sub(r"^https?://(?:www\d*\.)?", "https://", canonicalize_url(str(d_ex_sq.get("url", "")))) == cu_sq_norm:
                                 d_ex_sq["exact_release_match"] = True
+                                if not d_ex_sq.get("date"):
+                                    d_ex_sq["date"] = pick_sq[0]
                     if qt.wants_prior_edition:
                         max_rel = valid_sq[0][1].lower()
                         docs[:] = [d_s for d_s in docs if max_rel not in str(d_s.get("url", "")).lower()]
@@ -1068,14 +1080,25 @@ async def _run_find_pipeline(
                             d_ex["exact_bio_match"] = True
                     break
                 try:
-                    pg_bn = await fetcher.fetch(wiki_bn, account=None, deadline_at=min(deadline_at - 1.2, time.monotonic() + 2.5))
-                    if not pg_bn.error and pg_bn.status_code == 200 and pg_bn.body_text and len(pg_bn.body_text) > 5000:
-                        cu_bn = canonicalize_url(wiki_bn)
-                        seen_urls.add(cu_bn)
-                        d_bn = _hit_to_doc(SearchHit(url=wiki_bn, title=f"{cand_nm} - Wikipedia", snippet=f"{cand_nm} biography born", source="multihop_bio"))
-                        d_bn["exact_bio_match"] = True
-                        docs.insert(0, d_bn)
-                        break
+                    import json as _j_wp
+                    api_bn = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug_bn}"
+                    pg_bn = await fetcher.fetch(api_bn, account=None, deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.0))
+                    if not pg_bn.error and pg_bn.status_code == 200 and pg_bn.body_text:
+                        obj_bn = _j_wp.loads(pg_bn.body_text)
+                        extract_bn = str(obj_bn.get("extract") or "")
+                        if isinstance(obj_bn, dict) and obj_bn.get("type") != "disambiguation" and len(extract_bn) >= 60:
+                            wiki_canon = str((obj_bn.get("content_urls") or {}).get("desktop", {}).get("page") or wiki_bn)
+                            cu_bn = canonicalize_url(wiki_canon)
+                            if cu_bn not in seen_urls:
+                                seen_urls.add(cu_bn)
+                                d_bn = _hit_to_doc(SearchHit(url=wiki_canon, title=f"{obj_bn.get('title') or cand_nm} - Wikipedia", snippet=extract_bn[:600], source="multihop_bio"))
+                                d_bn["exact_bio_match"] = True
+                                docs.insert(0, d_bn)
+                            else:
+                                for d_ex in docs:
+                                    if canonicalize_url(str(d_ex.get("url", ""))) == cu_bn:
+                                        d_ex["exact_bio_match"] = True
+                            break
                 except Exception:  # noqa: BLE001
                     continue
 
@@ -1168,19 +1191,31 @@ async def _run_find_pipeline(
                             ),
                         )
 
-    # Multi-hop namesake hop-2: fires even without "born" when query asks who gave their name / named after / in honor of!
+    # Multi-hop namesake hop-2: only fire when query seeks the person's bio/birth/origin (so "<Subject> namesake" keeps <Subject> at [0]!)
+    # Skip when multihop_bio already grounded an exact Wikipedia biography (avoids generic "named after Nobel Prize" clobbering it!).
     if (
         not req.source
+        and not any(d_eb.get("exact_bio_match") for d_eb in docs)
+        and re.search(r"\b(?:birth|born|biography|age|when\s+was|gave\s+(?:his|her|their)\s+name\s+to)\b", req.query, re.I)
         and re.search(r"\b(?:gave\s+(?:his|her|their)\s+name\s+to|named\s+(?:for|after)|in\s+honou?r\s+of)\b", req.query, re.I)
         and time.monotonic() < deadline_at - 3.0
     ):
+        _ns_stop = {
+            "british columbia", "new york", "united states", "north america",
+            "nobel laureate", "nobel prize", "prize winning", "pulitzer prize",
+            "space telescope", "fields medal", "x ray",
+            "each other", "one another", "their own", "his own", "her own",
+            "its own", "the same", "our own", "many people", "the river",
+        }
         found_person = ""
-        for d_ns in docs[:10]:
+        for d_ns in docs[:18]:
+            if re.search(r"(?:facebook|instagram|tiktok|sporcle|youtube|pinterest|threads)\.com", str(d_ns.get("url", "")).lower()):
+                continue
             m_np = re.search(
-                r"\b(?:named\s+(?:after|for)|in\s+honou?r\s+of|designed\s+by\s+(?:his|her|their)\s+(?:father|mother|grandfather),?)\s+(?:the\s+(?:[a-z\-]+\s+){0,4})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
+                r"\b(?:[Nn]amed\s+(?:after|for)|[Ii]n\s+honou?r\s+of|[Dd]esigned\s+by\s+(?:his|her|their)\s+(?:father|mother|grandfather),?)\s+(?:the\s+(?:[a-z\-]+\s+){0,4})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
                 f"{d_ns.get('title','')} {d_ns.get('text','')}",
             )
-            if m_np and m_np.group(1).lower() not in {"british columbia", "new york", "united states", "north america", "nobel laureate"}:
+            if m_np and m_np.group(1).lower() not in _ns_stop and not re.search(r"\b(?:prize|award|medal|laureate|university|institute|observatory|foundation|each|other|another)\b", m_np.group(1), re.I):
                 found_person = m_np.group(1).strip()
                 break
         if not found_person:
@@ -1240,7 +1275,53 @@ async def _run_find_pipeline(
                 cu_nh = canonicalize_url(nh.url)
                 if cu_nh not in seen_urls:
                     seen_urls.add(cu_nh)
-                    docs.insert(0, _hit_to_doc(nh))
+                    d_nh = _hit_to_doc(nh)
+                    if (
+                        len(fp_parts) >= 2
+                        and "en.wikipedia.org/wiki/" in nh.url.lower()
+                        and fp_parts[0][:5] in nh.url.lower()
+                        and fp_parts[-1] in nh.url.lower()
+                    ):
+                        d_nh["exact_bio_match"] = True
+                    docs.insert(0, d_nh)
+            # Fast Wikipedia REST summary probe for "<Name>" or "<Name>_(<role>)" when search missed the disambiguated bio!
+            if len(fp_parts) >= 2 and time.monotonic() < deadline_at - 1.2:
+                has_fp_wiki = any(
+                    "en.wikipedia.org/wiki/" in str(d_w.get("url", "")).lower()
+                    and fp_parts[0][:5] in str(d_w.get("url", "")).lower()
+                    and fp_parts[-1] in str(d_w.get("url", "")).lower()
+                    for d_w in docs
+                )
+                if not has_fp_wiki:
+                    import json as _j_ns
+                    fp_slug = found_person.strip().replace(" ", "_")
+                    probe_slugs = [f"{fp_slug}_({m_rw.group(1).lower()})", fp_slug] if m_rw else [fp_slug]
+                    for ps_slug in probe_slugs:
+                        try:
+                            pg_ns = await fetcher.fetch(f"https://en.wikipedia.org/api/rest_v1/page/summary/{ps_slug}", account=None, deadline_at=min(deadline_at - 0.9, time.monotonic() + 1.8))
+                            if not pg_ns.error and pg_ns.status_code == 200 and pg_ns.body_text:
+                                obj_ns = _j_ns.loads(pg_ns.body_text)
+                                ext_ns = str(obj_ns.get("extract") or "")
+                                if (
+                                    isinstance(obj_ns, dict)
+                                    and obj_ns.get("type") == "standard"
+                                    and len(ext_ns) >= 80
+                                    and not re.search(r"\b(?:is|was)\s+(?:a|an)\s+(?:phrase|idiom|term|expression|song|album|film|novel|river|city|town|village|country|planet|star)\b", ext_ns[:140], re.I)
+                                ):
+                                    w_ns = str((obj_ns.get("content_urls") or {}).get("desktop", {}).get("page") or f"https://en.wikipedia.org/wiki/{ps_slug}")
+                                    cu_ns = canonicalize_url(w_ns)
+                                    if cu_ns not in seen_urls:
+                                        seen_urls.add(cu_ns)
+                                        d_ns_bio = _hit_to_doc(SearchHit(url=w_ns, title=f"{obj_ns.get('title') or found_person} - Wikipedia", snippet=ext_ns[:600], source="namesake_wiki"))
+                                        d_ns_bio["exact_bio_match"] = True
+                                        docs.insert(0, d_ns_bio)
+                                    else:
+                                        for d_ex_ns in docs:
+                                            if canonicalize_url(str(d_ex_ns.get("url", ""))) == cu_ns:
+                                                d_ex_ns["exact_bio_match"] = True
+                                    break
+                        except Exception:  # noqa: BLE001
+                            continue
 
     # Nobel / prize: (1) upgrade /biographical/, /history/, /speedread/ -> sibling /facts/ (concise birth+year!)
     # (2) follow /summary/ (directly or inferred from a sibling /facts/) to discover ALL co-laureate /facts/ pages!
@@ -1314,11 +1395,12 @@ async def _run_find_pipeline(
                 yr_pk = m_pk.group(2)
                 if prize_key is None or (re.search(r"\b(?:first|earliest|before\s+joint)\b", req.query, re.I) and int(yr_pk) < int(prize_key[1])):
                     prize_key = (cat_full, yr_pk, _cat3_map[cat_full])
-        if prize_key is None and re.search(r"\b(?:later|second|another)\s+(?:[a-z]+\s+){0,4}prize\b", req.query, re.I):
+        wants_later_q = bool(re.search(r"\b(?:later|second|another)\s+(?:[a-z]+\s+){0,4}prize\b", req.query, re.I))
+        if prize_key is None or wants_later_q:
             for d_p in docs[:6]:
                 u_p = str(d_p.get("url", ""))
                 m_bio = re.search(r"(?:britannica\.com/biography/|en\.wikipedia\.org/wiki/|/laureates/)([A-Za-z0-9_\-]+)", u_p)
-                if m_bio:
+                if m_bio and not re.fullmatch(r"\d+", m_bio.group(1)):
                     cand_name = m_bio.group(1).replace("_", " ").replace("-", " ").strip()
                     if len(cand_name) >= 4:
                         try:
@@ -1478,14 +1560,16 @@ async def _run_find_pipeline(
                                         d_inj = _hit_to_doc(SearchHit(url=facts_u, title=f"{name_l} — Nobel Prize in {cat_full.replace('-', ' ').title()} {yr_pk}", snippet=f"{name_l} Nobel Prize {yr_pk} Born: {b_date}, {b_loc} ({gen_l})", date=b_date if re.match(r"^\d{4}-\d{2}-\d{2}$", b_date) else None, source="nobel_api"))
                                         d_inj["nobel_api_match"] = True
                                         docs.insert(0, d_inj)
-                        # On co-laureate queries, ensure official award summary page exists as companion context
-                        if re.search(r"\b(?:co-laureate|co-award|shared|joint)\b", q_low_nb) and not any(f"/{yr_pk}/summary" in str(d_s.get("url", "")).lower() for d_s in docs):
+                        # On co-laureate / discovery queries, ensure official award summary page exists as companion context
+                        if re.search(r"\b(?:co-laureate|co-award|shared|joint|discovery)\b", q_low_nb) and not any(f"/{yr_pk}/summary" in str(d_s.get("url", "")).lower() for d_s in docs):
                             sum_u = f"https://www.nobelprize.org/prizes/{cat_full}/{yr_pk}/summary/"
                             cu_sum = canonicalize_url(sum_u)
                             if cu_sum not in seen_urls:
                                 seen_urls.add(cu_sum)
                                 all_names = ", ".join(n for n, *_ in parsed_laurs if n)
-                                docs.append(_hit_to_doc(SearchHit(url=sum_u, title=f"Nobel Prize in {cat_full.replace('-', ' ').title()} {yr_pk} — Summary", snippet=f"Shared prize summary: {all_names}", date=f"{yr_pk}-12-10", source="nobel_api_summary")))
+                                d_sum = _hit_to_doc(SearchHit(url=sum_u, title=f"Nobel Prize in {cat_full.replace('-', ' ').title()} {yr_pk} — Summary", snippet=f"Shared prize summary: {all_names}", date=f"{yr_pk}-12-10", source="nobel_api_summary"))
+                                d_sum["nobel_summary_companion"] = True
+                                docs.append(d_sum)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1601,8 +1685,12 @@ async def _run_find_pipeline(
                 )
                 for ah in alt_hits:
                     if canonicalize_url(ah.url) not in v_urls and pa_l in f"{ah.url} {ah.title} {ah.snippet}".lower() and not re.search(r"e\.pdf$", ah.url.lower()):
-                        alt_legal.append(_hit_to_doc(ah))
+                        d_ah = _hit_to_doc(ah)
+                        d_ah["alt_legal_companion"] = True
+                        alt_legal.append(d_ah)
                         break
+            for d_al in alt_legal:
+                d_al["alt_legal_companion"] = True
             docs[:] = verified_pdf_hits + alt_legal
 
     # Official first-party docs fallback for role queries when fusion returned only third-party blogs/FAQs
@@ -1660,6 +1748,12 @@ async def _run_find_pipeline(
         chosen_pos, labels, coverage_report = select_covering_set(
             kept_docs, kept_scores, sub_qs, max_results=max(settings.default_find_results, min(6, len(sub_qs) + 2))
         )
+        if chosen_pos and re.search(r"\b(?:namesake|named\s+(?:for|after))\b", req.query, re.I) and not re.search(r"\b(?:birth|born|biography)\b", req.query, re.I):
+            top_d0 = docs[ranked[0].index]
+            if re.search(r"\bnamed\s+(?:for|after)\s+[A-Z]", f"{top_d0.get('title','')} {top_d0.get('text','')}"):
+                if 0 in chosen_pos:
+                    chosen_pos.remove(0)
+                chosen_pos.insert(0, 0)
         final_ranked = []
         seen_mh_urls: set[str] = set()
         for pos in chosen_pos:
@@ -1679,7 +1773,7 @@ async def _run_find_pipeline(
             if re.search(r"en\.wikipedia\.org/wiki/\d{4}_(?:.*medal_table|[a-z]+_census)", top_u):
                 limit = 1
             elif docs[ranked[0].index].get("nobel_api_match") is True and exact_nobel_n >= 1 and "/facts/" in top_u:
-                limit = 2 if re.search(r"\b(?:co-laureate|co-award|shared|joint)\b", req.query, re.I) else 1
+                limit = 2 if re.search(r"\b(?:co-laureate|co-award|shared|joint|discovery|later)\b", req.query, re.I) else 1
             elif is_claim_check_query(req.query):
                 limit = min(2, len(ranked))
             elif len(ranked) >= 3:
@@ -1688,12 +1782,14 @@ async def _run_find_pipeline(
                 limit = settings.default_find_results
         else:
             limit = settings.default_find_results
-        # Deduplicate rfcNNNN vs rfcNNNN.html so RFC lookups never waste 2x tokens opening the same spec twice!
+        # Deduplicate rfcNNNN vs rfcNNNN.html, scheme/www mirror variants (http/https, www/www3),
+        # and zero-padded vs unpadded SEC EDGAR CIK paths (e.g. /data/0000051143/ vs /data/51143/)
         dedup_ranked: list = []
         seen_rfc_urls: set[str] = set()
         for rc in ranked:
             u_norm = re.sub(r"(/rfc/rfc\d+)\.html?$", r"\1", canonicalize_url(docs[rc.index]["url"]))
-            # Deduplicate zero-padded vs unpadded SEC EDGAR CIK paths (e.g. /data/0000051143/ vs /data/51143/)
+            u_norm = re.sub(r"^https?://(?:www\d*\.)?", "https://", u_norm, flags=re.I)
+            u_norm = re.sub(r"^(https://)docs\.([^/]+/.+)$", r"\1\2", u_norm, flags=re.I)
             u_norm = re.sub(r"(/archives/edgar/data/)0+(\d+/)", r"\1\2", u_norm, flags=re.I)
             if u_norm in seen_rfc_urls:
                 continue
@@ -1702,15 +1798,15 @@ async def _run_find_pipeline(
         final_ranked = dedup_ranked[:limit]
 
     results: list[FindResult] = []
-    for rc in final_ranked[: settings.max_find_results]:
+    for r_idx, rc in enumerate(final_ranked[: settings.max_find_results]):
         d = docs[rc.index]
         # Validate result URL strictly as HTTP(S)
         if not d["url"].startswith(("http://", "https://")):
             continue
-        cache.remember_role(d["url"], acct_key, req.role)
+        cache.remember_role(d["url"], acct_key, req.role, rank_idx=r_idx)
         cache.remember_query(d["url"], acct_key, req.query)
         if d.get("raw_url"):
-            cache.remember_role(d["raw_url"], acct_key, req.role)
+            cache.remember_role(d["raw_url"], acct_key, req.role, rank_idx=r_idx)
             cache.remember_query(d["raw_url"], acct_key, req.query)
         out_url = d["url"]
         out_url = re.sub(r"^(https?://(?:www\.)?rfc-editor\.org/(?:rfc|info)/rfc\d+)(?:/|\?.*|#.*)?$", lambda m: f"{m.group(1).replace('/info/', '/rfc/')}.html", out_url, flags=re.I)

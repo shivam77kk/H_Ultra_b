@@ -253,19 +253,22 @@ class HybridRanker:
         def _is_junk(d: dict) -> bool:
             u = str(d.get("url", "")).lower()
             t = f"{d.get('title', '')} {d.get('text', '')[:400]}".lower()
-            if d.get("blocked_host"):
-                return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|/video/|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
             if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref|worldatlas|geneastar|cloudconsole|icytales|foxbusiness|prabook|humansofhistory|slideshare|paristopten|thefamouspeople|historydata|archania|earthsky|thoughtco)\.|^https?://(?:www\.)?wuli\.wiki(?:/|$)|^https?://tip\.golang\.org/|^https?://adjkjc\.github\.io/|^https?://[^/]*\.vercel\.app/|^https?://(?:www\.)?linkedin\.com/pulse/|^https?://(?:www\.)?threads\.com/|^https?://(?:www\.)?[a-z0-9\-]*tickets[a-z0-9\-]*\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench|/nomination/archive/|/inductees/|/\d+-fun-fact|science\.nasa\.gov/resource/|wikipedia\.org/wiki/portal:|wikipedia\.org/w/index\.php\?[^#]*oldid=)", u):
                 return True
             if "official" in q_low_d and "/draft/" in u:
                 return True
-            # Drop non-English localized paths: 5-char (fr_fr, nl-nl) AND 2-char (/tw/, /fr/, /vi/, /ja/, /zh/, /ko/, /de/, /es/, /pt/, /ru/, /it/)!
+            # Drop non-English localized paths: 5-char (fr_fr, nl-nl), 2-char ?hl=XX (e.g. ?hl=he), AND 2-char (/tw/, /fr/, /vi/, ...)
             m_l = re.search(r"(?:^|/|\?|&)(?:hl=)?([a-z]{2}[-_][a-z]{2})(?:/|$|\?|&)", u)
             if m_l and m_l.group(1).replace("_", "-") not in {"en-us", "en-gb", "en-ca", "en-au"}:
                 return True
+            m_hl2 = re.search(r"(?:\?|&)hl=([a-z]{2})(?:&|#|$)", u)
+            if m_hl2 and m_hl2.group(1) != "en":
+                return True
             if re.search(r"^https?://[^/]+/(?:tw|cn|jp|ja|zh|ko|fr|de|es|pt|it|ru|vi|pl|nl|tr|ar|th|id|sv|da|fi|no|cs|uk|ro)(?:/|$|\?)", u):
+                return True
+            if re.search(r"^https?://docs\.[^/]+\.cn(?:/|$)|^https?://[^/]*\.(?:amazonaws|cloud\.google)\.cn(?:/|$)", u):
                 return True
             # Drop predominantly non-ASCII/CJK/Cyrillic/Arabic pages when query is ASCII English
             if not re.search(r"[^\x00-\x7f]", query):
@@ -412,10 +415,12 @@ class HybridRanker:
                         ]
                         if exact_us:
                             prim_court = exact_us
-                # Strictly prefer official government court hosts (.uscourts.gov, govinfo, cornell, loc.gov) over mirrors!
+                # Strictly prefer official government court hosts (.uscourts.gov, govinfo, cornell, loc.gov) over mirrors,
+                # while keeping any explicit alt_legal_companion verified alongside a docket-verified opinion!
                 gov_court = [
                     i for i in prim_court
                     if re.search(r"(?:uscourts\.gov|govinfo\.gov/content/pkg/uscourts|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|tile\.loc\.gov/.*?usrep)", str(docs[i].get("url", "")).lower())
+                    or docs[i].get("alt_legal_companion") is True
                 ]
                 clean_orig = gov_court or prim_court
             elif is_court_q and re.search(r"\b([a-z]{4,})\s+v\.\s+", q_low_d):
@@ -759,6 +764,12 @@ class HybridRanker:
             if re.search(r"\b(?:lts\s+series|release\s+notes|initial\s+stable|minor\s+series|first\s+stable|x\.y\.0)\b", q_low_d):
                 if re.search(r"(?:/doc/devel/release|/downloads/releases|/releaselog/|/chronology|/download/(?:\?|$))", url_l):
                     src_adj += 0.40
+                # Prefer direct per-version /releaselog/X_Y_0.html over aggregate chronology.html when both exist
+                if re.search(r"/chronology\.html(?:\?|$)", url_l) and any(
+                    d0.get("exact_release_match") is True or re.search(r"/releaselog/\d+_\d+_0\.html", str(d0.get("url", "")).lower())
+                    for d0 in docs
+                ):
+                    src_adj -= 3.50
                 # Direct per-version official release-note pages beat /releases/ index pages (without hurting /downloads/releases/ vs /branches/)!
                 if re.search(r"/releases/?$", url_l) and "/downloads/" not in url_l:
                     src_adj -= 1.40
@@ -814,7 +825,7 @@ class HybridRanker:
                     src_adj -= 6.00
                 if re.search(r"(?:worldatlas\.com|/rivers/)", url_l) and re.search(r"\b(?:explorer|birth|born|biography)\b", q_low_d):
                     src_adj -= 6.00
-                if re.search(r"wikipedia\.org/wiki/[^/]*(?:pyramid|tower|bridge|museum|palace|observatory|statue|cathedral)", url_l) and not has_bio_date:
+                if re.search(r"wikipedia\.org/wiki/[^/]*(?:pyramid|tower|bridge|museum|palace|observatory|statue|cathedral)", url_l) and not has_bio_date and re.search(r"\b(?:birth|born|biography|age|when\s+was)\b", q_low_d):
                     src_adj -= 5.00
                 # Prefer canonical Wikipedia slug when duplicate redirect alias shares the exact same page title
                 if "en.wikipedia.org/wiki/" in url_l:
@@ -850,6 +861,11 @@ class HybridRanker:
                     src_adj += 4.00
                     if "en.wikipedia.org/wiki/" in url_l:
                         src_adj += 3.20
+                elif not re.search(r"\b(?:birth|born|biography)\b", q_low_d) and re.search(r"en\.wikipedia\.org/wiki/", url_l):
+                    # Prefer the subject article ("Eiffel Tower") when query asks namesake without asking birth/bio
+                    t_core_ns = re.sub(r"\s*[-–|]\s*wikipedia.*$", "", str(d.get("title", "")).lower()).strip()
+                    if t_core_ns and len(t_core_ns) >= 4 and t_core_ns in q_low_d:
+                        src_adj += 3.60
                 if url_l.startswith("http://") and not re.search(r"\.(?:gov|edu|org)(?:/|$)", url_l):
                     src_adj -= 2.40
                 if "en.wikipedia.org/wiki/" not in url_l and not re.search(r"\.(?:gov|edu)(?:/|$)", url_l):
@@ -877,8 +893,12 @@ class HybridRanker:
                     src_adj += 1.60
                 if re.search(r"/facts/?$", url_l):
                     src_adj += 5.50
+                elif re.search(r"/summary/?$", url_l) and re.search(r"\b(?:co-laureate|co-award|shared|joint|discovery)\b", q_low_d):
+                    src_adj += 0.40
                 elif re.search(r"/(?:history|speedread|summary|press-release|biographical)/?$", url_l):
                     src_adj -= 2.80
+                if d.get("nobel_summary_companion") is True:
+                    src_adj += 14.50
                 # Grounded Nobel API match bonus (injected by server.py official api.nobelprize.org/2.1 lookup)
                 if d.get("nobel_api_match") is True:
                     src_adj += 14.00
