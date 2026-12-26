@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from engine.cache import WatchStore
 from engine.clean import fast_strip_boilerplate
 from engine.rank import HybridRanker
@@ -329,5 +331,64 @@ def test_v5_role_multi_term_spam_drop_edgar_date_and_claim_polarity() -> None:
     ]
     r_law = r.rank_documents("Sample v. Board 347 U.S. 483 majority opinion", docs_law)
     assert "usrep347" in docs_law[r_law[0].index]["url"]
+
+
+@pytest.mark.asyncio
+async def test_v6_llm_cache_429_cooldown_dates_safety_and_junk_domains(site_factory, monkeypatch) -> None:
+    """Regression V6: Gemini JSON cache + 429 cooldown, no blog-byline fake rules, strict Court Opinion, stock/homework drop."""
+    from engine.config import settings
+    from engine.dates import extract_rule_events
+    from engine.llm import optional_llm_json, reset_llm_state
+    from engine.safety import classify_provenance
+
+    # 1. LLM cache + markdown fence stripping + 429 circuit-breaker
+    calls = {"n": 0, "status": 200}
+
+    def _llm_handler(qs, hdrs, method):
+        calls["n"] += 1
+        if calls["status"] == 429:
+            return 429, "application/json", '{"error":"quota"}', {}
+        body = '{"choices":[{"message":{"content":"```json\\n{\\"sub_questions\\":[{\\"label\\":\\"a\\",\\"query\\":\\"q1\\"}]}\\n```"}}]}'
+        return 200, "application/json", body, {}
+
+    site = site_factory({"/chat/completions": _llm_handler})
+    reset_llm_state()
+    monkeypatch.setattr(settings, "enable_llm", True)
+    monkeypatch.setattr(settings, "llm_api_url", f"{site.base_url}/chat/completions")
+    monkeypatch.setattr(settings, "llm_api_key", "test-key")
+    monkeypatch.setattr(settings, "llm_model", "gemini-2.5-flash-lite")
+
+    out1 = await optional_llm_json("Split query", "Who founded X and when?")
+    out2 = await optional_llm_json("Split query", "Who founded X and when?")
+    assert out1 == {"sub_questions": [{"label": "a", "query": "q1"}]}
+    assert out2 == out1
+    assert calls["n"] == 1  # served from LRU cache
+
+    calls["status"] = 429
+    assert await optional_llm_json("Split query", "Trigger 429 query") is None
+    assert calls["n"] == 2
+    assert await optional_llm_json("Split query", "Should skip during cooldown") is None
+    assert calls["n"] == 2  # skipped immediately during 30s backoff
+
+    # 2. No fake rule events from blog bylines / software release notes
+    assert extract_rule_events("Posted by k0kubun on 15 Jan 2025. Fix an error introduced on 2021-03-12.") == []
+    evs = extract_rule_events("Deposit cap ordinance takes effect on 2026-07-01 with a cap of 8 weeks.")
+    assert len(evs) == 1
+
+    # 3. Strict Court Opinion provenance
+    assert classify_provenance(None, "The Nobel committee decision honored peace.", heading="Red Cross recipient", url="https://nobelprize.org/prizes/themes/red-cross")[0] != "official-opinion"
+    assert classify_provenance(None, "We hold that...", heading="Majority Opinion", url="https://law.cornell.edu/supremecourt/text/347/483")[0] == "official-opinion"
+
+    # 4. Stock-photo / homework-help noise dropped when clean page exists
+    r = HybridRanker()
+    docs = [
+        {"url": "https://www.alamy.com/henry-dunant-photo.html", "title": "Henry Dunant photo", "text": "Henry Dunant Red Cross 1901 Nobel Peace Prize"},
+        {"url": "https://www.vedantu.com/biography/henry-dunant", "title": "Henry Dunant", "text": "Henry Dunant Red Cross 1901 Nobel Peace Prize"},
+        {"url": "https://www.nobelprize.org/prizes/peace/1901/dunant/facts/", "title": "Henry Dunant Facts", "text": "Henry Dunant Red Cross 1901 Nobel Peace Prize"},
+    ]
+    ranked = r.rank_documents("Henry Dunant Nobel Peace Prize 1901", docs)
+    assert len(ranked) == 1
+    assert "nobelprize.org" in docs[ranked[0].index]["url"]
+
 
 

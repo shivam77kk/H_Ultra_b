@@ -70,11 +70,11 @@ async def decompose_query(query: str) -> list[SubQuestion]:
     if not is_multihop_query(query):
         return [SubQuestion(label="main", query=query, key_terms=_key_terms(query))]
 
-    # Optional LLM enhancement (behind ENABLE_LLM=1, 4s timeout)
+    # Optional LLM enhancement (behind ENABLE_LLM=1, fast Gemini Flash-Lite + 429 cooldown fallback)
     llm_res = await optional_llm_json(
-        "Split the search query into 2 to 4 minimal self-contained factual sub-questions needed to answer it.",
+        "Split the search query into 2 to 4 short, web-search-ready keyword sub-queries needed to retrieve every distinct entity, date, birth year, award year, founding year, or rule fact. Resolve obvious entity relationships ONLY when unambiguous in the question text; otherwise describe the entity cleanly for web search.",
         query,
-        schema_hint='{"sub_questions": [{"label": "short", "query": "search query"}]}',
+        schema_hint='{"sub_questions": [{"label": "2-4 word label", "query": "concise search keywords"}]}',
     )
     if llm_res and isinstance(llm_res.get("sub_questions"), list):
         subs = []

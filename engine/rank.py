@@ -232,6 +232,8 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia)\.|baike\.baidu\.com)", u):
+                return True
             m_l = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", u)
             if m_l and m_l.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
                 return True

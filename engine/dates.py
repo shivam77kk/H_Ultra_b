@@ -282,12 +282,13 @@ def extract_rule_events(text: str, source_url: str = "") -> list[RuleEvent]:
                 kind = "effective"
             events.append(RuleEvent(kind=kind, text=sent, start_date=d_start, source_url=source_url, extracted_value=val))
         else:
-            # Generic sentence with amendment/rule verb + date
-            if _AMEND_RE.search(sent) or re.search(r"\b(?:deadline|due|before|by|on)\b", sent, re.I):
-                dates = find_all_dates(sent)
-                if dates:
-                    kind = "amended" if _AMEND_RE.search(sent) else "effective"
-                    events.append(RuleEvent(kind=kind, text=sent, start_date=dates[0], end_date=dates[1] if len(dates) > 1 else None, source_url=source_url, extracted_value=val))
+            # Generic sentence ONLY when paired with explicit legal/rule/deadline cue (never plain "on <date>" blog bylines!)
+            if _AMEND_RE.search(sent) or re.search(r"\b(?:deadline|due\s+(?:by|on)|ordinance|statute|regulation|deposit\s+(?:cap|limit)|takes?\s+effect|in\s+force|cap\s+of|limit\s+of|repeal(?:ed|s)?|expir(?:es|ed))\b", sent, re.I):
+                if not re.search(r"\b(?:posted\s+by|written\s+by|updated\s+by|author\s*:|fix\s+an\s+error|bug\s+fix(?:es)?)\b", sent, re.I):
+                    dates = find_all_dates(sent)
+                    if dates:
+                        kind = "amended" if _AMEND_RE.search(sent) else "effective"
+                        events.append(RuleEvent(kind=kind, text=sent, start_date=dates[0], end_date=dates[1] if len(dates) > 1 else None, source_url=source_url, extracted_value=val))
 
     # Deduplicate identical sentences
     uniq: list[RuleEvent] = []

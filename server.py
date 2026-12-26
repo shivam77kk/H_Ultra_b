@@ -237,11 +237,12 @@ async def _build_page_analysis(
                 ),
             )
 
-    # Check if governing rule exists on query date (skip for accounting balance sheets/census/sports tables!)
+    # Check if governing rule exists on query date (skip for static tables/balance sheets/changelogs!)
     is_static_fact_query = bool(
         re.search(
             r"\b(?:balance\s+sheets?|form\s+10-k|annual\s+report|census|olympics|world\s+cup|"
-            r"medal\s+table|goodwill|deferred\s+tax|inventories|property,?\s+plant|total\s+(?:current\s+)?assets)\b",
+            r"medal\s+table|goodwill|deferred\s+tax|inventories|property,?\s+plant|total\s+(?:current\s+)?assets|"
+            r"lts\s+series|minor\s+series|patch\s+release|initial\s+release|release\s+notes|x\.y\.0)\b",
             query,
             re.I,
         )

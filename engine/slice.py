@@ -1186,6 +1186,11 @@ def analyze_page(
         for src_u, payload in extra_json_payloads:
             if src_u.endswith("#__chart_instances__"):
                 continue
+            # Skip generic schema.org image/breadcrumb JSON-LD blobs once real HTML slices exist
+            if slices and isinstance(payload, dict) and "@context" in payload:
+                pt = str(payload.get("@type", "")).lower()
+                if pt in {"imageobject", "breadcrumblist", "website", "organization", "webpage", "itemlist"}:
+                    continue
             j_slices, order = _slice_structured_json(payload, eff_url, doc_date, order)
             slices.extend(j_slices)
 

@@ -465,7 +465,7 @@ def classify_provenance(
         return ("user-comment", spoofed)
 
     # Official / primary signals (from page/section structure, NOT user comments)
-    if re.search(r"\b(?:opinion|ruling|judgment|decision|en banc|circuit|court)\b", f"{heading} {url}", re.I):
+    if re.search(r"(?:/supremecourt/|/usrep/|/caselaw/|court\s+opinion|majority\s+opinion|en\s+banc|supreme\s+court|circuit\s+court|district\s+court|u\.s\.\s+reports)", f"{heading} {url}", re.I):
         return ("official-opinion", False)
     if _OFFICIAL_ZONE_RE.search(f"{heading} {url} {attr_blob[:240]}"):
         return ("official", False)

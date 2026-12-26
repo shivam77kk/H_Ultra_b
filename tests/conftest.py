@@ -85,3 +85,13 @@ def site_factory():
     yield _make
     for s in sites:
         s.stop()
+
+
+@pytest.fixture(autouse=True)
+def _disable_live_llm_in_tests(monkeypatch):
+    """Keep tests offline and quota-free even when .env sets ENABLE_LLM=1."""
+    from engine.config import settings
+    from engine.llm import reset_llm_state
+
+    monkeypatch.setattr(settings, "enable_llm", False)
+    reset_llm_state()
