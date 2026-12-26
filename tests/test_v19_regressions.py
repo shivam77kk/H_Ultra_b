@@ -56,3 +56,17 @@ def test_role_slice_ranking_demotes_nav_fluff_and_boosts_real_prices_and_quotas(
     ]
     idx_e = rk.rank_slices("AWS Lambda launch review", slices_e, role="engineering", max_items=2)
     assert slices_e[idx_e[0]].slice_id == "lim"
+
+
+def test_workers_paid_plan_word_boundary_filters_siblings():
+    """'paid' contains substring 'ai' — must NOT disable /workers-ai/, /kv/, /d1/ filtering!"""
+    rk = HybridRanker()
+    docs = [
+        {"url": "https://developers.cloudflare.com/workers-ai/platform/pricing/", "title": "Pricing · Workers AI", "text": "Cloudflare Workers paid plan pricing neurons"},
+        {"url": "https://developers.cloudflare.com/kv/platform/pricing/", "title": "Pricing · KV", "text": "Cloudflare Workers paid plan kv pricing"},
+        {"url": "https://developers.cloudflare.com/workers/platform/pricing/", "title": "Pricing · Workers", "text": "Cloudflare Workers paid plan pricing $5/month"},
+    ]
+    r = rk.rank_documents("Cloudflare Workers paid plan", docs, role="finance", dedup=True)
+    urls = [docs[x.index]["url"] for x in r]
+    assert urls == ["https://developers.cloudflare.com/workers/platform/pricing/"], f"Sibling leaked: {urls}"
+

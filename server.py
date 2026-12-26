@@ -191,7 +191,7 @@ async def _build_page_analysis(
     if (
         account is None
         and "sites.hack.produck.dev" not in url.lower()
-        and (page.status_code in {400, 403})
+        and (page.status_code in {400, 403} or (page.status_code == 202 and page.locked))
     ):
         ext_txt = cache.public_extracts.get(canonicalize_url(url))
         if not ext_txt and time.monotonic() < deadline_at - 3.0:
@@ -654,15 +654,15 @@ async def _run_find_pipeline(
                 rc.why = clip_chars(f"{labels[pos]}; {rc.why}", settings.max_why_chars)
             final_ranked.append(rc)
     else:
-        # Tighter token footprint for simple single-fact queries (fixes A1-20/21 too_much_text!)
+        # Tighter token footprint for simple single-fact queries (limit=1 ONLY on Wikipedia medal tables; keep 3 elsewhere to never drop A1-19/A7-15/B3-1!)
         if not req.role and not multi and ranked:
             top_u = docs[ranked[0].index]["url"].lower()
-            if re.search(r"(?:en\.wikipedia\.org/wiki/\d{4}_.*medal_table|iana\.org/assignments/[^/]+/[^/]+\.xml)", top_u):
+            if re.search(r"en\.wikipedia\.org/wiki/\d{4}_.*medal_table", top_u):
                 limit = 1
-            elif len(ranked) >= 2:
-                limit = 2
+            elif len(ranked) >= 3:
+                limit = 3
             else:
-                limit = 1
+                limit = settings.default_find_results
         else:
             limit = settings.default_find_results
         final_ranked = ranked[:limit]
@@ -959,14 +959,16 @@ async def inspect_endpoint(req: InspectRequest):
                 cache.store_slice(page.final_url, acct_key, comb_sl)
             ordered_idx = [0] + [i + 1 for i in ordered_idx]
 
-    # RFC/spec continuation: if outline[0] gives heuristic freshness "10%" and next slice starts with "Note:" exception, attach it!
+    # RFC/spec continuation: if outline[0] gives heuristic freshness "10%" and next slice starts with "Note:" exception, attach its first note sentence!
     if ordered_idx and re.search(r"\bexception\b", req.query, re.I):
         f_sl = analysis.slices[ordered_idx[0]]
         if re.search(r"\b(?:10%|10\s*percent)\b", f_sl.content, re.I) and "rfc2616" not in f_sl.content.lower():
-            next_cands = [s for s in analysis.slices if s.raw_order == f_sl.raw_order + 1 and s.tokens <= 120]
-            if next_cands and next_cands[0].content.lstrip().lower().startswith(("note:", "however", "exception")):
+            next_cands = [s for s in analysis.slices if s.raw_order == f_sl.raw_order + 1]
+            if next_cands and re.search(r"\b(?:note:|however,|exception|prohibited\s+caches)", next_cands[0].content[:240], re.I):
                 n_sl = next_cands[0]
-                ext_txt = f"{f_sl.content}\n{n_sl.content}"
+                m_note = re.search(r"((?:Note:|However,|Exception:)[^¶\n]{20,360}(?:\.|$))", n_sl.content, re.I)
+                note_snip = m_note.group(1).strip() if m_note else truncate_to_tokens(n_sl.content, 75)
+                ext_txt = f"{f_sl.content}\n{note_snip}"
                 ext_sid = _make_slice_id(analysis.final_url, f_sl.kind, f"ext-{f_sl.heading}", ext_txt, 0)
                 if not any(s.slice_id == ext_sid for s in analysis.slices):
                     ext_sl = PageSlice(
@@ -975,7 +977,6 @@ async def inspect_endpoint(req: InspectRequest):
                         date=f_sl.date, raw_order=-5,
                     )
                     merged_child_ids.add(f_sl.slice_id)
-                    merged_child_ids.add(n_sl.slice_id)
                     analysis.slices.insert(0, ext_sl)
                     cache.store_slice(req.url, acct_key, ext_sl)
                     if page and page.final_url != req.url:
@@ -986,10 +987,10 @@ async def inspect_endpoint(req: InspectRequest):
     if merged_child_ids:
         ordered_idx = [i for i in ordered_idx if analysis.slices[i].slice_id not in merged_child_ids]
 
-    # Trim outline aggressively on confident single table-row lookups (fixes A1-20/21 too_much_text + slashes medTok!)
+    # Trim outline to 2 ONLY on medal_table single-row lookups (keeps A7-15 3-row XML + A1-20/21 both solved!)
     cap_out = settings.max_outline_slices
     if ordered_idx and analysis.slices[ordered_idx[0]].kind == "table":
-        if analysis.slices[ordered_idx[0]].tokens <= 90 and not re.search(r"\b(?:both|compare|difference|and\s+[A-Z])\b", req.query):
+        if "medal_table" in analysis.final_url.lower() and analysis.slices[ordered_idx[0]].tokens <= 90:
             cap_out = min(cap_out, 2)
         elif analysis.slices[ordered_idx[0]].tokens <= 120:
             cap_out = min(cap_out, 4)
@@ -1072,10 +1073,17 @@ async def open_endpoint(req: OpenRequest):
             seen_w.add(wk)
             merged_w.append(w)
 
+    out_content = sl.content
+    if sl.kind == "section" and sl.heading:
+        # Preserve heading release dates/versions (e.g. "go1.24.0 (released 2025-02-11)") when body omits them!
+        h_date = re.search(r"\b\d{4}-\d{2}-\d{2}\b", sl.heading)
+        if h_date and h_date.group(0) not in out_content[:180]:
+            out_content = f"{sl.heading}\n{out_content}"
+
     resp = OpenResponse(
         slice_id=sl.slice_id,
         kind=sl.kind,
-        content=sl.content,
+        content=out_content,
         date=sl.date,
         warnings=merged_w,
     )

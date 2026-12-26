@@ -264,7 +264,8 @@ class HybridRanker:
             ):
                 return True
             # Hard-filter sibling cloud products so role queries never return /workers-ai/, /d1/, /kv/, or /functions/!
-            if "workers" in q_low_d and "ai" not in q_low_d and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", u):
+            # Use word boundary \bai\b so "paid" does NOT disable filtering!
+            if "workers" in q_low_d and not re.search(r"\bai\b", q_low_d) and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", u):
                 return True
             if "cloud run" in q_low_d and "functions" not in q_low_d and "/functions/" in u:
                 return True
@@ -485,8 +486,8 @@ class HybridRanker:
                     src_adj -= 0.95
             if re.search(r"\.(?:xml|csv)(?:\?|$)", url_l) and "iana.org/assignments" in url_l or (re.search(r"/assignments/[^/]+/[^/]+\.(?:xml|csv)", url_l)):
                 src_adj += 0.45
-            # Penalize sibling cloud product paths strongly (e.g. /workers-ai/ or /kv/ for /workers/, /functions/ for Cloud Run)
-            if "workers" in q_low_d and "ai" not in q_low_d and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", url_l):
+            # Penalize sibling cloud product paths strongly (word boundary \bai\b so "paid" never matches!)
+            if "workers" in q_low_d and not re.search(r"\bai\b", q_low_d) and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", url_l):
                 src_adj -= 2.20
             if "cloud run" in q_low_d and "/functions/" in url_l:
                 src_adj -= 2.20
@@ -504,6 +505,10 @@ class HybridRanker:
                     src_adj -= 0.45
                 if re.search(r"(?:[_\-]\d+[_\-][1-9]\d*(?:\.html|-released)|preview\d*|rc\d*|alpha\d*|beta\d*)", url_l):
                     src_adj -= 0.90
+                if re.search(r"/news/20\d{2}/?$", url_l) or re.search(r"/news-\d+_\d+_\d+\.html", url_l):
+                    src_adj -= 1.20
+                if "official" in q_low_d and "en.wikipedia.org" in url_l and not "lts" in q_low_d:
+                    src_adj -= 0.65
                 if re.search(r"(?:versionlog\.com|devnewsletter\.com|mungomash\.com|releaserun\.com|cloud\.google\.com/appengine)", url_l):
                     src_adj -= 0.65
             # Biography / birth-year queries: prefer actual person pages with birth dates over monument/overview pages!
