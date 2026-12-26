@@ -1413,7 +1413,7 @@ async def _run_find_pipeline(
                     upgraded_facts.append(SearchHit(url=fu, title=d_nb.get("title", fu), snippet=d_nb.get("text", ""), source="nobel_facts_upgrade"))
         if upgraded_facts and time.monotonic() < deadline_at - 1.5:
             up_pages = await asyncio.gather(
-                *[fetcher.fetch(sh.url, account=req.account, deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5)) for sh in upgraded_facts[:3]],
+                *[fetcher.fetch(sh.url, account=req.account, deadline_at=min(deadline_at - 0.8, time.monotonic() + 3.5)) for sh in upgraded_facts[:3]],
                 return_exceptions=True,
             )
             for sh, pg_u in zip(upgraded_facts[:3], up_pages):
@@ -1439,7 +1439,7 @@ async def _run_find_pipeline(
                 fact_links = list(dict.fromkeys(re.findall(r'href=["\']([^"\']*?/prizes/[^/]+/\d{4}/[^/"\']+/facts/?)["\']', pg_s.body_text, re.I)))
                 abs_fls = [_u_j_nb(pg_s.final_url or sum_cands[0], fl) for fl in fact_links[:5]]
                 fl_pages = await asyncio.gather(
-                    *[fetcher.fetch(u_f, account=req.account, deadline_at=min(deadline_at - 1.5, time.monotonic() + 2.5)) for u_f in abs_fls],
+                    *[fetcher.fetch(u_f, account=req.account, deadline_at=min(deadline_at - 0.8, time.monotonic() + 3.5)) for u_f in abs_fls],
                     return_exceptions=True,
                 )
                 for abs_fl, pg_fl in zip(abs_fls, fl_pages):
@@ -2018,6 +2018,10 @@ async def _run_find_pipeline(
             u_norm = re.sub(r"(/rfc/rfc\d+)\.html?$", r"\1", canonicalize_url(docs[rc.index]["url"]))
             u_norm = re.sub(r"^https?://(?:www\d*\.)?", "https://", u_norm, flags=re.I)
             u_norm = re.sub(r"^https://python\.org/dev/peps/(pep-\d+)/?$", r"https://peps.python.org/\1", u_norm, flags=re.I)
+            # Collapse short PEP redirect URLs (peps.python.org/585 -> peps.python.org/pep-0585)
+            u_norm = re.sub(r"^https://peps\.python\.org/(\d{1,4})/?$", lambda m: f"https://peps.python.org/pep-{int(m.group(1)):04d}", u_norm, flags=re.I)
+            # Collapse ACL Anthology front-matter volume wrapper (.0 -> .0.pdf) so duplicate PDFs never appear twice!
+            u_norm = re.sub(r"^(https://aclanthology\.org/\d{4}\.[a-z0-9\-]+\.0)(?:\.pdf)?/?$", r"\1.pdf", u_norm, flags=re.I)
             u_norm = re.sub(r"^(https://)docs\.([^/]+/.+)$", r"\1\2", u_norm, flags=re.I)
             u_norm = re.sub(r"(/archives/edgar/data/)0+(\d+/)", r"\1\2", u_norm, flags=re.I)
             if u_norm in seen_rfc_urls:

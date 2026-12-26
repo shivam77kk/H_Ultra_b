@@ -1002,6 +1002,15 @@ class HybridRanker:
                 src_adj += 0.55
             elif "pythondiscord" in url_l:
                 src_adj -= 0.40
+            # General CMS-sibling disambiguation (e.g. django-cms.org must never beat djangoproject.com on Django LTS queries!)
+            if re.search(r"\b(?:lts|release\s+notes)\b", q_low_d) and "cms" not in q_low_d:
+                m_prod_cms = re.match(r"^([a-z]{3,16})\b", q_low_d.strip())
+                if m_prod_cms:
+                    _p_nm = m_prod_cms.group(1)
+                    if f"{_p_nm}-cms." in url_l or f"/{_p_nm}-cms" in url_l:
+                        src_adj -= 8.00
+                    elif f"docs.{_p_nm}project." in url_l:
+                        src_adj += 3.00
             # Boost exact canonical technical terms (e.g. PEP 585 "standard collections" vs PEP 484)
             if re.search(r"\bbuilt-in\s+collection\s+generics|standard\s+collections\b", q_low_d):
                 if "standard collections" in t_low or "type hinting generics" in t_low:
@@ -1594,9 +1603,11 @@ class HybridRanker:
                 if re.search(r"\b(?:special\s+theme|theme\s+track|industry\s+track|student\s+research|demo\s+track)\b", c_low_fm):
                     base -= 2.60
                 if re.search(r"\b(?:overall,\s+we\s+received|received\s+(?:more\s+than\s+)?[\d,]+\s+submissions?)\b.{0,120}\baccepted\s+[\d,]+", c_low_fm):
-                    base += 5.20
+                    base += 10.00
                 elif re.search(r"\baccepted\s+[\d,]+\s+(?:papers?\s+)?(?:at|to)\s+the\s+main\s+conference|[\d,]+\s+(?:papers?\s+)?were\s+accepted\s+to\s+the\s+main\s+conference", c_low_fm):
-                    base += 3.50
+                    base += 8.50
+                elif re.search(r"\b(?:deepest\s+thanks|express\s+my\s+thanks|grateful\s+to\s+our|program\s+chairs?\s*[—\-])\b", c_low_fm) and not re.search(r"\baccepted\s+[\d,]+|[\d,]+\s+papers?\s+were\s+accepted", c_low_fm):
+                    base -= 2.80
                 elif re.search(r"\b(?:front\s+matter|preface|papers?\s+(?:were\s+)?accepted|submissions?)\b", c_low_fm):
                     base += 0.90
             # Lead intro booster for single-version release notes / blog posts (e.g. go.dev/doc/go1.23 "arrives in August 2024"!)
