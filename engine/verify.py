@@ -230,6 +230,7 @@ def analyze_claim_support(
         is_syllabus = bool(_SYLLABUS_HEADING_RE.search(heading))
 
         for sent in split_sentences(text):
+            sent = re.sub(r"([a-z])-\s+([a-z])", r"\1\2", sent)
             if len(sent) > 650:
                 continue
             sr = classify_sentence_role(sent, heading)
@@ -247,6 +248,9 @@ def analyze_claim_support(
                 base_score += 0.25
             elif sr.role in {"argument", "dissent"}:
                 base_score -= 0.28
+            # Demote quoted trial-transcript colloquies ("The DEFENDANT:", "THE COURT:")
+            if re.search(r"\bthe\s+(?:defendant|plaintiff|witness|mr\.|ms\.)\s*:", sent, re.I):
+                base_score -= 0.50
             if is_syllabus:
                 base_score -= 0.30
             if saw_majority_marker and in_majority and not in_separate:

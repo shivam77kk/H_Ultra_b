@@ -297,7 +297,8 @@ class HybridRanker:
         top_k = fused_order[: min(30, n)]
         if self._reranker is not None and len(top_k) > 1:
             if role and role.strip():
-                # Gate below already rejects zero-overlap off-topic docs, so CE can focus cleanly on reader role!
+                # Strong coverage bonus below enforces full query topic ("mobile kitchen" > "mobile" SIM card),
+                # keeping CE focused on the reader's role so finance/engineering/security separate cleanly!
                 ce_query = f"{role.strip()}"
                 ce_weight = 1.15
             else:
@@ -353,8 +354,17 @@ class HybridRanker:
             src_adj = 0.0
             if re.search(r"(?:/archives/edgar/data/|/supremecourt/text/|/usrep/|/register(?:/|$|\?)|/ordinance|/statute|/legislation|medal_table|final_standings)", url_l):
                 src_adj += 0.24
-            if re.search(r"\b(?:majority\s+opinion|u\.s\.\s+\d+|holding|case\s+law|claim)\b", q_low_d) and re.search(r"(?:/supremecourt/text/|/ll/usrep/|/usrep\d+/)", url_l):
-                src_adj += 0.42
+            if is_10k_q and "/archives/edgar/data/" in url_l:
+                src_adj += 0.55
+            if "medal table" in q_low_d and "medal_table" in url_l:
+                src_adj += 0.45
+            if re.search(r"\b(?:majority\s+opinion|u\.s\.\s+\d+|holding|case\s+law|claim)\b", q_low_d):
+                if "/supremecourt/text/" in url_l:
+                    src_adj += 0.58  # clean HTML majority opinion beats scanned OCR PDFs
+                elif re.search(r"(?:/ll/usrep/|/usrep\d+/)", url_l):
+                    src_adj += 0.42
+            if re.search(r"(?:^https?://[^/]*\.github\.io/footnote/|/datasets/[^/]+/financebench|edgar-online\.com)", url_l):
+                src_adj -= 0.48
             if re.search(r"^https?://(?:developers|docs|reference|api)\.", url_l):
                 src_adj += 0.28
             if re.search(r"\.(?:gov|edu)(?:/|$)", url_l):
@@ -369,16 +379,20 @@ class HybridRanker:
             m_loc = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", url_l)
             if m_loc and m_loc.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
                 src_adj -= 0.60
-            # Query-term relevance gate + soft coverage bonus on role queries:
-            # drops zero-overlap noise, rewards full-topic matches (e.g. "mobile kitchen" > "mobile" SIM card),
-            # while still letting a strongly role-matched doc (e.g. /security-model/) win via cross-encoder!
+            # Query-term relevance gate + exact core-phrase & coverage bonus on role queries:
+            # ensures "mobile kitchen" crushes single-word "mobile" SIM cards / "kitchen" mills even if
+            # the distractor echoes role words, while keeping role separation intact on sibling doc pages!
             if role and role.strip() and q_core_toks and any_has_q_overlap:
-                d_toks = set(tokenize_bm25(f"{d.get('title','')} {re.sub(r'[^a-z0-9]+', ' ', url_l)} {d.get('text','')}"))
+                d_plain = f"{d.get('title','')} {re.sub(r'[^a-z0-9]+', ' ', url_l)} {d.get('text','')}".lower()
+                d_toks = set(tokenize_bm25(d_plain))
                 ov_cnt = len(q_core_toks & d_toks)
                 if ov_cnt == 0:
                     src_adj -= 0.85
                 else:
                     src_adj += 0.60 * (ov_cnt / len(q_core_toks))
+                    q_core_seq = " ".join(t for t in tokenize_bm25(query) if len(t) >= 3)
+                    if len(q_core_seq.split()) >= 2 and q_core_seq in d_plain:
+                        src_adj += 2.60
             if re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d):
                 if re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", url_l):
                     src_adj -= 0.48

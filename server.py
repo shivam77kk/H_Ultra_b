@@ -54,6 +54,8 @@ from engine.tokens import clip_chars, estimate_tokens
 from engine.verify import analyze_claim_support
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("agent-search")
 
 cache = EngineCache(max_entries=settings.cache_max_entries, ttl_s=settings.cache_ttl_s)
@@ -207,8 +209,8 @@ async def _build_page_analysis(
         elif gov is not None and gov.status_on_target == "future":
             warnings.append(make_warning("outdated", f"Stated rule takes effect after {qt.as_of}."))
 
-    # Claim verification (Failure Class 2): prepend deciding holding sentence slice when applicable
-    passages = [(s.heading or s.title, s.content) for s in analysis.slices[:40]]
+    # Claim verification (Failure Class 2): scan ALL slices so holdings near the end of long opinions aren't missed!
+    passages = [(s.heading or s.title, s.content) for s in analysis.slices]
     verdict = await asyncio.to_thread(
         analyze_claim_support,
         query,
@@ -676,7 +678,7 @@ async def inspect_endpoint(req: InspectRequest):
     paired_two: Optional[tuple[PageSlice, PageSlice, str]] = None
     if len(qc_i.paired_targets) == 2 and len(ordered_idx) >= 2:
         s0, s1 = analysis.slices[ordered_idx[0]], analysis.slices[ordered_idx[1]]
-        if s0.kind == "table" and s1.kind == "table" and s0.tokens <= 80 and s1.tokens <= 80 and s0.slice_id != s1.slice_id:
+        if s0.kind == "table" and s1.kind == "table" and s0.tokens <= 115 and s1.tokens <= 115 and s0.slice_id != s1.slice_id:
             paired_two = (s0, s1, f"Paired rows: {qc_i.paired_targets[0][:24]} & {qc_i.paired_targets[1][:24]}")
     if paired_two is None and len(ordered_idx) >= 2:
         # Also detect two top compact table rows whose entity labels (e.g. "5 - Japan", "20 - Spain") BOTH appear in query!
@@ -685,7 +687,7 @@ async def inspect_endpoint(req: InspectRequest):
         seen_ents: set[str] = set()
         for idx_r in ordered_idx[:5]:
             sr = analysis.slices[idx_r]
-            if sr.kind != "table" or sr.tokens > 65 or "table summary:" in sr.title.lower():
+            if sr.kind != "table" or sr.tokens > 95 or "table summary:" in sr.title.lower():
                 continue
             m_ent = re.search(r"Table row:\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z][A-Za-z\s]{2,24}?)(?:\s*[‡*†(]|$)", sr.title)
             if not m_ent:

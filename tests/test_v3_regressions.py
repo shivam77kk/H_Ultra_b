@@ -391,4 +391,51 @@ async def test_v6_llm_cache_429_cooldown_dates_safety_and_junk_domains(site_fact
     assert "nobelprize.org" in docs[ranked[0].index]["url"]
 
 
+def test_v7_role_ml_mobile_kitchen_transcript_filter_and_table_cap() -> None:
+    """Regression V7: ML role+query beats single-word SIM card, trial transcript demoted, medal_table & row cap."""
+    from engine.verify import analyze_claim_support
+
+    # 1. With ML loaded, SIM card ("mobile" + role words) must still lose to "mobile kitchen"
+    r = HybridRanker()
+    r.load()
+    docs_mk = [
+        {"url": "https://iir.example/3739226", "title": "SIM card", "text": "A disaster relief coordinator uses a mobile SIM card for phone communications."},
+        {"url": "https://iir.example/7644664", "title": "Food mill", "text": "A kitchen food mill used for preparing soup in disaster relief."},
+        {"url": "https://iir.example/7158428", "title": "Mobile kitchen", "text": "A mobile kitchen serves hot meals during disaster relief operations."},
+    ]
+    ranked_mk = r.rank_documents("what is a mobile kitchen", docs_mk, role="disaster relief coordinator")
+    assert docs_mk[ranked_mk[0].index]["url"].endswith("/7158428")
+
+    # 2. Court opinion claim-check skips trial transcript colloquy & handles OCR hyphenation
+    v = analyze_claim_support(
+        'Does the majority opinion back the claim that "separate schools are inherently unequal"?',
+        [
+            ("Background", 'The DEFENDANT: "I believe separate schools are equal."'),
+            ("Majority Opinion", "We conclude that in public education separate educational facilities are inher- ently unequal."),
+        ],
+    )
+    assert "DEFENDANT:" not in v.deciding_sentence
+    assert "inherently unequal" in v.deciding_sentence
+
+    # 3. Clean HTML Supreme Court opinion beats OCR PDF and benchmark-leak github.io/footnote
+    docs_law = [
+        {"url": "https://tile.loc.gov/storage-services/service/ll/usrep/usrep347/usrep347483.pdf", "title": "Brown v. Board PDF", "text": "Brown v. Board 347 U.S. 483 majority opinion"},
+        {"url": "https://www.law.cornell.edu/supremecourt/text/347/483", "title": "Brown v. Board", "text": "Brown v. Board 347 U.S. 483 majority opinion"},
+    ]
+    assert "law.cornell.edu" in docs_law[r.rank_documents("Brown v. Board 347 U.S. 483 majority opinion", docs_law)[0].index]["url"]
+
+    docs_sec = [
+        {"url": "https://cbai96cbai.github.io/footnote/q/financebench_id_10285.html", "title": "Boeing 2018 10-K", "text": "Boeing FY2018 Form 10-K Consolidated Statements"},
+        {"url": "https://www.sec.gov/Archives/edgar/data/12927/000001292719000010/a201812dec31.htm", "title": "Boeing 2018 10-K", "text": "Boeing FY2018 Form 10-K Consolidated Statements"},
+    ]
+    assert "sec.gov" in docs_sec[r.rank_documents("Boeing FY2018 Form 10-K Consolidated Statements", docs_sec)[0].index]["url"]
+
+    # 4. Giant broken table row is capped <= 320 tokens
+    big_cells = "word " * 800
+    rows = "".join(f"<tr><td>Row {i}</td><td>{big_cells if i == 0 else '10'}</td></tr>" for i in range(10))
+    pa = analyze_page(f"<html><body><table><thead><tr><th>Name</th><th>Val</th></tr></thead><tbody>{rows}</tbody></table></body></html>", "https://example.org/t")
+    assert all(s.tokens <= 360 for s in pa.slices if s.kind == "table")
+
+
+
 

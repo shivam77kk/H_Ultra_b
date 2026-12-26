@@ -377,6 +377,7 @@ def _slice_tables(
                     )
                 else:
                     row_content = meta_line + fn_line
+                row_content = truncate_to_tokens(row_content, 320)
                 row_tok = estimate_tokens(row_content)
                 title = clip_chars(f"{prefix} Table row: {row_label} ({label_base})".strip(), 110)
                 slices.append(
