@@ -334,6 +334,8 @@ def analyze_claim_support(
             for (_, sr, overlap), ce in zip(top, ce_scores):
                 # Normalize sigmoid-ish boost while keeping strong rhetorical priority separation
                 role_adj = 2.0 if sr.role == "holding" else (-2.0 if sr.role in {"argument", "dissent"} else 0.0)
+                if _STRONG_CONTRADICT_RE.search(sr.text):
+                    role_adj += 3.5
                 reranked.append((float(ce) + role_adj + overlap * 2.0, sr, overlap))
             reranked.sort(key=lambda x: x[0], reverse=True)
             top = reranked
