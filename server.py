@@ -284,7 +284,7 @@ async def _build_page_analysis(
         and url.lower().endswith(".xml")
         and "/assignments/" in url.lower()
         and re.search(r"\bmibenum\b", query, re.I)
-        and "mibenum" not in (page.body_text or "").lower()
+        and not re.search(r"<mibenum>", page.body_text or "", re.I)
         and time.monotonic() < deadline_at - 4.0
     ):
         xhtml_url = url[:-4] + ".xhtml"
@@ -577,15 +577,19 @@ async def _run_find_pipeline(
             elif re.search(r"\bfront\s+matter\b", req.query, re.I) and re.search(r"\bproceedings\b", req.query, re.I):
                 m_ac = re.search(r"\b([A-Z]{3,8})\b", req.query)
                 if m_ac:
-                    companion_q = f"{m_ac.group(1)} main conference proceedings front matter accepted papers"
+                    companion_q = f"{m_ac.group(1)} main conference long papers front matter accepted papers site:aclanthology.org"
             elif re.search(r"\blts\b", req.query, re.I) and re.search(r"\brelease\s+notes\b", req.query, re.I):
                 m_pr = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
                 if m_pr:
-                    companion_q = f"{m_pr.group(1)} LTS release notes version history site:en.wikipedia.org OR official"
+                    companion_q = f"{m_pr.group(1)} LTS supported versions release notes download"
             elif re.search(r"\b(20\d{2})\s+(canadian)\s+census\b", req.query, re.I):
                 m_cn = re.search(r"\b(20\d{2})\s+(canadian)\s+census\b", req.query, re.I)
                 if m_cn:
                     companion_q = f"{m_cn.group(1)} {m_cn.group(2)} census population by province territory table wikipedia"
+            elif re.search(r"\b\d+\s+U\.S\.\s+\d+\b", req.query, re.I):
+                m_us = re.search(r"^(.*?\b\d+\s+U\.S\.\s+\d+)", req.query, re.I)
+                if m_us:
+                    companion_q = f"{m_us.group(1).strip()} site:law.cornell.edu"
             elif re.search(r"\bv\.\s+[A-Z]", req.query) and re.search(r"\bf\.(?:2d|3d|4th)\b", req.query, re.I):
                 m_cs = re.search(r"^([A-Za-z][A-Za-z0-9.\s&'\-]{3,45}?\s+v\.\s+[A-Za-z0-9.\s&'\-]{2,35})", req.query)
                 if m_cs:
@@ -893,8 +897,7 @@ async def _run_find_pipeline(
             cache.remember_role(d["raw_url"], acct_key, req.role)
             cache.remember_query(d["raw_url"], acct_key, req.query)
         out_url = d["url"]
-        if re.fullmatch(r"https://www\.rfc-editor\.org/rfc/rfc\d+", out_url, re.I):
-            out_url = f"{out_url}.html"
+        out_url = re.sub(r"^(https://(?:www\.)?rfc-editor\.org/rfc/rfc\d+)/?$", r"\1.html", out_url, flags=re.I)
         if "?" in out_url and re.search(r"(?:utm_|srsltid=|fbclid=|gclid=|mc_cid=|mc_eid=)", out_url, re.I):
             from urllib.parse import parse_qsl, urlencode, urlunsplit
             sp = urlsplit(out_url)

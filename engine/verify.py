@@ -221,8 +221,10 @@ def _polarity_relation(claim: str, sentence: str) -> tuple[str, float]:
 
 
 def split_sentences(text: str) -> list[str]:
+    # Join single PDF/column mid-sentence line breaks (e.g. "The person\nof ordinary skill") before splitting
+    norm = re.sub(r"(?<=[a-z,;:])\s*\n\s*(?=[a-z])", " ", text)
     out: list[str] = []
-    for chunk in _SENT_SPLIT_RE.split(text):
+    for chunk in _SENT_SPLIT_RE.split(norm):
         c = " ".join(chunk.split()).strip()
         if not c:
             continue
@@ -305,7 +307,10 @@ def analyze_claim_support(
             if saw_majority_marker and in_majority and not in_separate:
                 base_score += 0.28
             if _STRONG_CONTRADICT_RE.search(sent):
-                base_score += 0.14
+                base_score += 0.35
+            # Reject chopped OCR fragments starting with lowercase or stray citation abbreviation ("S. strued...")
+            if re.match(r"^(?:[a-z]|[A-Z]\.\s+[a-z])", sent):
+                base_score -= 0.45
             candidates.append((base_score, sr, overlap))
 
     if not candidates:

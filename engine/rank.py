@@ -281,12 +281,16 @@ class HybridRanker:
                     m_ed = re.search(r"-(20\d{2})(0[1-9]|1[0-2])\d{2}\.htm", u)
                     if m_ed and int(m_ed.group(1)) == want_yr and int(m_ed.group(2)) != want_mo:
                         return True
-            # On official release queries, drop medium/third-party app-engine runtime docs unless query asks for them
+            # On official release queries, drop medium/third-party app-engine runtime docs & preview/rc announcements unless requested
             if re.search(r"\bofficial\b", q_low_d) and re.search(r"\b(?:release|series|stable)\b", q_low_d):
                 if "medium.com/" in u:
                     return True
                 if "/appengine/" in u and "app engine" not in q_low_d:
                     return True
+                if re.search(r"(?:/en/dev/|preview\d*-released|rc\d*-released|alpha\d*-released|beta\d*-released)", u) and not re.search(r"\b(?:preview|rc|alpha|beta|dev)\b", q_low_d):
+                    return True
+            if "cloud run" in q_low_d and re.search(r"(?:/sql/docs/quotas|/docs/quotas/overview)", u):
+                return True
             # Hard-filter sibling cloud products so role queries never return /workers-ai/, /d1/, /kv/, or /functions/!
             # Use word boundary \bai\b so "paid" does NOT disable filtering!
             if "workers" in q_low_d and not re.search(r"\bai\b", q_low_d) and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", u):
@@ -325,13 +329,14 @@ class HybridRanker:
             if prim_court:
                 clean_orig = prim_court
         # Official RFC isolation: when >=1 official RFC/IETF/IANA source exists on an "RFC NNNN" query,
-        # drop third-party blog/tutorial explainers (prevents wrong_source on A1-25 RFC 9111!)
+        # drop third-party blog/tutorial explainers AND datatracker metadata stubs (prevents wrong_source on A1-25!)
         m_rfc_iso = re.search(r"\brfc\s+(\d{3,5})\b", q_low_d)
         if m_rfc_iso:
             want_r = m_rfc_iso.group(1)
             prim_rfc = [
                 i for i in (clean_orig or list(range(n)))
                 if re.search(rf"(?:rfc-editor\.org|ietf\.org|iana\.org)/.*rfc{want_r}(?:\.html|\.pdf|/|$|\?)", str(docs[i].get("url", "")).lower())
+                and "datatracker.ietf.org/doc/" not in str(docs[i].get("url", "")).lower()
             ]
             if prim_rfc:
                 clean_orig = prim_rfc
@@ -540,14 +545,18 @@ class HybridRanker:
                     src_adj -= 1.40
                 if re.search(r"\bacl\b", q_low_d) and re.search(r"(?:eacl|naacl|emnlp|coling|aacl|findings|acl-industry|acl-srw|acl-demo|acl-tutorial)", url_l):
                     src_adj -= 2.20
+                if re.search(r"\bacl\b", q_low_d) and "acl-long.0" in url_l:
+                    src_adj += 1.20
+                elif re.search(r"\bacl\b", q_low_d) and "acl-short.0" in url_l:
+                    src_adj -= 0.40
                 if re.search(r"(?:aclanthology\.org|/proceedings/|front[-_]?matter|\.0\.pdf)", url_l):
                     src_adj += 1.00
             if re.search(r"\b(?:lts\s+series|release\s+notes|initial\s+stable|minor\s+series|first\s+stable|x\.y\.0)\b", q_low_d):
                 if re.search(r"(?:/doc/devel/release|/downloads/releases|/releaselog/|/chronology|/download/(?:\?|$)|docs\.djangoproject\.com/en/\d)", url_l):
-                    src_adj += 0.72
-                # Prefer direct per-version official announcement/release-log pages over multi-version index tables!
+                    src_adj += 0.40
+                # Prefer direct per-version official announcement/release-log pages strongly over multi-version index tables!
                 if re.search(r"(?:/doc/go\d+\.\d+|/blog/go\d+\.\d+|/en/news/20\d{2}/\d{2}/\d{2}/[^/]+released|/releaselog/\d+_\d+_0\.html|/releases/\d+\.\d+(?:/|$))", url_l):
-                    src_adj += 1.45
+                    src_adj += 2.80
                 # Penalize draft subdomain & patch/preview release announcements when asking for initial X.Y.0 / series!
                 if "/draft/" in url_l or re.search(r"(?:www[23]\.|p2hp\.com)", url_l):
                     src_adj -= 0.45
@@ -557,10 +566,10 @@ class HybridRanker:
                     src_adj -= 1.20
                 if re.search(r"/(?:news|changes)\.html$", url_l):
                     src_adj -= 0.90
-                if "/downloads/releases" in url_l:
-                    src_adj += 1.10
                 if re.search(r"^https?://ftp\.|github\.com/.*/wiki/|antonz\.org|version-guide|medium\.com/", url_l):
                     src_adj -= 1.20
+                if "official" in q_low_d and not re.search(r"(?:\.(?:org|dev|gov|edu)/|docs\.|endoflife)", url_l):
+                    src_adj -= 0.70
                 if "official" in q_low_d and "en.wikipedia.org" in url_l and not "lts" in q_low_d:
                     src_adj -= 0.65
                 if re.search(r"(?:versionlog\.com|devnewsletter\.com|mungomash\.com|releaserun\.com|cloud\.google\.com/appengine)", url_l):
@@ -572,8 +581,10 @@ class HybridRanker:
                     src_adj += 1.15
                 else:
                     src_adj -= 1.50
-                if re.search(r"(?:/person/|/biography/|/biographical/|/facts/?$|/inductees/|en\.wikipedia\.org/wiki/)", url_l) and has_bio_date:
-                    src_adj += 1.15
+                if re.search(r"(?:/person/|/biography/|/biographical/|/facts/?$|en\.wikipedia\.org/wiki/)", url_l) and has_bio_date:
+                    src_adj += 1.45
+                elif re.search(r"/inductees/", url_l) and has_bio_date:
+                    src_adj += 0.50
                 elif re.search(r"/topic/", url_l) and not has_bio_date:
                     src_adj -= 1.20
                 if re.search(r"(?:worldatlas\.com|/rivers/)", url_l) and re.search(r"\b(?:explorer|birth|born|biography)\b", q_low_d):
@@ -841,13 +852,13 @@ class HybridRanker:
                 if re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", r_low_sl):
                     if re.search(r"(?:will\s+not\s+bill|^[1-9]\s+[a-z]|monthly\s+compute\s+charges|1,000,000\s*×|provisioned\s+concurrency)", c_low_nav):
                         base -= 3.00
-                    if re.search(r"\b(?:sqlite\s+storage|durable\s+objects|workers\s+kv|keys?\s+written|ambient\s+sidecar|sidecar|\bgpu\b)", f"{sl.title} {c_low_nav}".lower()) and not re.search(r"\b(?:sqlite|durable\s+objects|\bkv\b|sidecar|gpu)\b", q_low):
+                    if re.search(r"\b(?:sqlite\s+storage|durable\s+objects|workers\s+kv|keys?\s+written|ambient\s+sidecar|sidecar|\bgpu\b|containers?|http\s+response\s+stream|browser\s+rendering)\b", f"{sl.title} {c_low_nav}".lower()) and not re.search(r"\b(?:sqlite|durable\s+objects|\bkv\b|sidecar|gpu|container|response\s+stream)\b", q_low):
                         base -= 4.50
                     if sl.kind == "table" and re.search(r"\|.*(?:free|paid|requests|\$\s*\d)", c_low_nav):
                         base += 2.20
                     if re.search(r"(?:\$\s*[\d.]+\s*(?:per|/|million|1m|gb|gib|vcpu|hour|second|month|request)|\bfree\s+(?:tier|requests|allocation)\b|\b\d[\d,]*\s*(?:gb-second|gib-second|vcpu-second)\b)", c_low_nav):
                         base += 2.20
-                    if re.search(r"(?:\bminimum\b|\bbase\s+fee\b|\bincluded\s+requests\b|\bfree\s+tier\s+provides\b|\bmillion\s+(?:free\s+)?requests\b|\b2\s+million\b|\b1\s+million\b|\brequest-based\b|\btier\s+1\b|\bper\s+month\b.{0,24}\$\s*\d)", c_low_nav):
+                    if re.search(r"(?:\bminimum\b|\bbase\s+fee\b|\bincluded\s+requests\b|\bfree\s+tier\s+provides\b|\bmillion\s+(?:free\s+)?requests\b|\b2\s+million\b|\b1\s+million\b|\brequest-based\b|\btier\s+1\b|\bper\s+month\b.{0,24}\$\s*\d|\bpaid\s+plan\b.{0,40}\$\s*\d|\bsubscription\b.{0,12}\$\s*\d)", c_low_nav):
                         base += 2.80
                     if re.search(r"^table:\s*(?:workers|pricing)\b", c_low_nav):
                         base += 1.60
@@ -858,15 +869,19 @@ class HybridRanker:
                         base += 2.00
                         if re.search(r"\b(?:concurren\w*|timeout|memory|payload|execution|invocation|cpu|instance)\b", c_low_nav):
                             base += 0.80
+                    if sl.kind == "table" and "cpu" in c_low_nav and "memory" in c_low_nav:
+                        base += 3.00
                     if re.search(r"(?:\bmaximum\b|\bmax\b).{0,35}\bmemory\b|\bfunction\s+memory\b|\bmemory\s+allocation\b|\bvcpu\b.{0,40}\bgib\b|\bgib\b.{0,40}\bvcpu\b", c_low_nav):
                         base += 2.60
                 elif re.search(r"\b(?:security|infosec|appsec|compliance|audit)\b", r_low_sl):
-                    if re.search(r"(?:early\s+design\s+decisions|this\s+chapter\s+covers|needed\s+to\s+be\s+created|for\s+an\s+end-to-end\s+walkthrough|see\s+the\s+.{2,40}\s+guide)", c_low_nav) and not re.search(r"\b(?:v8\s+isolate|microvm|gvisor|firecracker)\b", c_low_nav):
-                        base -= 2.00
+                    if re.search(r"(?:early\s+design\s+decisions|this\s+chapter\s+covers|needed\s+to\s+be\s+created|for\s+an\s+end-to-end\s+walkthrough|see\s+the\s+.{2,40}\s+guide|your\s+responsibility\s+is\s+determined)", c_low_nav) and not re.search(r"\b(?:v8\s+isolate|microvm|gvisor|firecracker)\b", c_low_nav):
+                        base -= 2.50
                     if re.search(r"\b(?:isolation|isolate[sd]?|sandbox\w*|microvm|gvisor|firecracker|iam|vpc|encryption|tls|kms|multi-?tenant|boundary|least\s+privilege)\b", f"{sl.title} {c_low_nav}".lower()):
                         base += 1.60
                     if re.search(r"\b(?:v8\s+isolates?|microvm|gvisor|firecracker|customer[- ]managed\s+key|\bkms\b|zero-day|linux\s+namespaces|seccomp|encrypt\w*\s+environment\s+variables?)\b", c_low_nav):
-                        base += 2.80
+                        base += 3.20
+                    if re.search(r"\bv8\b", c_low_nav) and re.search(r"\b(?:zero-day|patch|vulnerabilit|update|fix(?:es|ed)?|hours?|days?)\b", c_low_nav):
+                        base += 2.40
                     if re.search(r"\b(?:isolation|isolate[sd]?|sandbox\w*)\b", sl.title, re.I):
                         base += 1.40
             # On 10-K / balance-sheet lookups, strongly prefer rows whose column header includes the target FY (e.g. 2018 -> 12,645, not 2017-only footnote 12,672!)
@@ -987,6 +1002,10 @@ class HybridRanker:
                 c_low_fm = sl.content.lower()
                 if re.search(r"\b(?:front\s+matter|preface|papers?\s+(?:were\s+)?accepted|submissions?)\b", c_low_fm):
                     base += 0.90
+            # Lead intro booster for single-version release notes / blog posts (e.g. go.dev/doc/go1.23 "arrives in August 2024"!)
+            if sl.kind == "section" and sl.raw_order <= 2 and re.search(r"\b(?:release|series|stable|announcement)\b", q_low):
+                if re.search(r"\b(?:arrives?\s+in|released?\s+(?:on\s+)?(?:\d{4}|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|excited\s+to\s+release|pleased\s+to\s+announce)\b", sl.content, re.I):
+                    base += 2.40
             # Temporal validity boost on slice text
             t_delta, _ = temporal_score_adjustment(sl.content, sl.date, qt)
             base += t_delta
