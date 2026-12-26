@@ -46,3 +46,27 @@ def test_v56_wikipedia_maintenance_banner_demoted_below_lead_bio():
     ]
     order = r.rank_slices("explorer who gave his name to the longest river birth date", slices)
     assert slices[order[0]].slice_id == "lead"
+
+
+def test_v56b_birth_lifespan_lead_beats_marriage_date_slice():
+    r = HybridRanker()
+    slices = [
+        PageSlice(
+            slice_id="married",
+            kind="section",
+            title="Sample Explorer > Later life",
+            content="He settled near Cornwall and married Jane Doe on June 2, 1820.",
+            tokens=16,
+            raw_order=4,
+        ),
+        PageSlice(
+            slice_id="birth",
+            kind="section",
+            title="Sample Explorer",
+            content="Sample Explorer (May 20, 1776 – August 18, 1862) was a Canadian fur trader and explorer born in New York.",
+            tokens=24,
+            raw_order=0,
+        ),
+    ]
+    order = r.rank_slices("Sample Explorer explorer birth date", slices)
+    assert slices[order[0]].slice_id == "birth"

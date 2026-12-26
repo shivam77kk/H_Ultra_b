@@ -1530,10 +1530,12 @@ class HybridRanker:
             if re.search(r"\b(?:birth|born|date\s+of\s+birth|award\s+year)\b", q_low):
                 if re.search(r"(?:\bwhat\s+is\s+.{2,40}\s+best\s+known\s+for\b|\bafter\s+retiring\b)", f"{sl.title} {sl.content[:120]}", re.I) and not re.search(r"\bborn\b|\b1[5-9]\d{2}\s*[–\-]", sl.content, re.I):
                     base -= 3.20
-                if re.search(r"(?:\bborn\s*[:\-]?\s*(?:\d{1,2}\s+)?[a-z]+\s+\d{1,2}?,?\s*1[5-9]\d{2}\b|\b1[5-9]\d{2}\b\s*[–\-]\s*[^)\n]{0,28}\b(?:1[6-9]|20)\d{2}\b|\bborn\b.{0,36}\b1[5-9]\d{2}\b|\bborn:\s*[a-z]+\s+\d{1,2},?\s*1[5-9]\d{2}\b)", sl.content, re.I):
-                    base += 2.20
+                if re.search(r"(?:\bborn\s*[:\-]?\s*(?:on\s+|in\s+)?(?:\d{1,2}\s+)?[a-z]+\s+\d{1,2}?,?\s*1[5-9]\d{2}\b|\bwas\s+born\b.{0,36}\b1[5-9]\d{2}\b|\(\s*(?:[a-z.]+\s+\d{1,2},?\s+|\d{1,2}\s+[a-z]+\s+)?1[5-9]\d{2}\s*[–\-]\s*[^)\n]{0,28}\b(?:1[6-9]|20)\d{2}\b|\bborn:\s*[a-z]+\s+\d{1,2},?\s*1[5-9]\d{2}\b)", sl.content, re.I):
+                    base += 5.50
                 elif not re.search(r"\b1[5-9]\d{2}\b", sl.content):
                     base -= 2.50
+                elif re.search(r"\b(?:married|settled|died|buried|journals?)\b", sl.content, re.I) and not re.search(r"\bborn\b", sl.content, re.I):
+                    base -= 2.00
                 m_city_s = re.search(r"\b([a-z]{3,18})[- ]born\b|\bborn\s+(?:in|at)\s+([a-z]{3,18})\b", q_low)
                 if m_city_s and (m_city_s.group(1) or m_city_s.group(2)).lower() in sl.content.lower():
                     base += 1.60
