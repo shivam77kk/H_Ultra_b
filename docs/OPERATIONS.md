@@ -34,7 +34,7 @@ All keys are read from environment or `.env` by `engine/config.py`. Never commit
 |---|---|---|
 | `PORT` | `8787` | Listening port on `127.0.0.1` (`--port` CLI flag overrides). |
 | `DEFAULT_FIND_RESULTS` | `4` | Target `/find` result count (`1..10`; multi-hop may expand up to `10`). |
-| `MAX_OUTLINE_SLICES` | `8` | Maximum `/inspect` outline items (`1..200`). |
+| `MAX_OUTLINE_SLICES` | `6` | Maximum `/inspect` outline items (`1..200`; trimmed to `3` on non-UGC/non-release/non-rule pages, `2` on medal/census tables). |
 | `MAX_WHY_CHARS` | `99` | Engine cap on `why` (`20..300`). |
 | `CALL_DEADLINE_S` | `17.5` | Soft per-call deadline inside the `20 s` contract timeout. |
 | `FETCH_TIMEOUT_S` | `12.0` | Per-request `httpx` timeout. |
@@ -42,12 +42,14 @@ All keys are read from environment or `.env` by `engine/config.py`. Never commit
 | `MAX_PAGINATION_PAGES` | `5` | Max linked API / pagination pages followed during locked-page recovery. |
 | `MAX_HOPS` | `2` | Max contextual out-link hops during multi-hop `/find`. |
 | `ALLOW_LOOPBACK_FETCH` | `1` | Allows `127.0.0.1`/`localhost` fetches (needed for pytest servers and `LOCAL_CORPUS_DIR`). Metadata IPs are always blocked. |
-| `HTTP_USER_AGENT` | `AgentSearchEngine/1.0 (+http://127.0.0.1; research@local.invalid)` | Polite RFC User-Agent header. |
-| `SEARCH_PROVIDER` | `auto` | `you \| brave \| tavily \| serper \| exa \| ddg \| local \| auto`. |
+| `HTTP_USER_AGENT` | `H_Ultra_b/1.0 (https://github.com/shivam77kk/H_Ultra_b)` | Polite User-Agent header (override with a contact email in `.env` if needed for strict archives). |
+| `SEARCH_PROVIDER` | `auto` | `you \| brave \| tavily \| serper \| serpapi \| exa \| ddg \| local \| auto`. |
+| `SEARCH_FUSION` | `1` | Fuse multiple configured open-web search providers concurrently (`400`/`402`/`432` auto-cool `3600s`, `429` cools `600s`). |
 | `YOU_API_KEY` | `""` | You.com Search API key (`source` omitted). |
 | `BRAVE_API_KEY` | `""` | Brave Search API key. |
-| `TAVILY_API_KEY` | `""` | Tavily Search API key. |
+| `TAVILY_API_KEY` | `""` | Tavily Search API key (`TAVILY_API_KEYS` accepts comma-separated rotation list). |
 | `SERPER_API_KEY` | `""` | Serper Search API key. |
+| `SERPAPI_API_KEY` | `""` | SerpApi Search API key. |
 | `EXA_API_KEY` | `""` | Exa Search API key. |
 | `SEARXNG_URL` | `""` | Optional self-hosted SearXNG JSON search base URL. |
 | `LOCAL_CORPUS_DIR` | `""` | Folder of real local `.html`/`.htm`/`.md`/`.txt` files served via `/_corpus/` for offline `MODE=check`. |

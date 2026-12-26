@@ -79,7 +79,7 @@ flowchart TD
 5. Checks temporal validity relative to `as_of` and attaches `{code: "outdated"}` warnings when rules are superseded/expired or future-dated; if a governing rule resolves, inserts a pinned `[Rule in force on <date>]` slice (`raw_order = -2`).
 6. Runs `analyze_claim_support` when the query asks to verify a claim; if a deciding sentence is found, inserts a pinned `[Decision: SUPPORTED|CONTRADICTED]` slice (`raw_order = -1`).
 7. Stores every slice in `cache.slice_index` keyed by `(canonical_url, account_slot, slice_id)`.
-8. Ranks slices with `ranker.rank_slices`, keeps pinned synthetic slices (`raw_order < 0`) first, trims to `MAX_OUTLINE_SLICES` (default `8`), enforces the `64 KiB` cap, and records telemetry (`full_page_tokens` vs `outline_slice_tokens`).
+8. Ranks slices with `ranker.rank_slices`, keeps pinned synthetic slices (`raw_order < 0`) first, drops child slices already merged into index-0 synthetic slices, trims to `MAX_OUTLINE_SLICES` (default `6`; `3` on non-UGC/non-release/non-rule pages, `2` on compact medal/census tables), enforces the `64 KiB` cap, and records telemetry (`full_page_tokens` vs `outline_slice_tokens`).
 
 ### 3. `POST /open`
 

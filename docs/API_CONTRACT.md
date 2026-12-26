@@ -109,7 +109,7 @@ Returns addressable, ranked slices from a single URL without returning the whole
 {
   "outline": [
     {
-      "slice_id": "t-benchmark-results-a1b2c3d4e5",
+      "slice_id": "t-a1b2c3d4e5",
       "kind": "table",
       "title": "[Measured] Table row: Queue C (Benchmark results)",
       "tokens": 68
@@ -121,10 +121,10 @@ Returns addressable, ranked slices from a single URL without returning the whole
 
 | Field | Type | Constraints |
 |---|---|---|
-| `outline` | `array` | Contract allows `0..200`; engine returns up to `MAX_OUTLINE_SLICES=8`. |
-| `slice_id` | `string` | `1..200` chars, deterministic URL-safe hash (`<kind_initial>-<slug>-<sha1_10>`). |
+| `outline` | `array` | Contract allows `0..200`; engine defaults to `MAX_OUTLINE_SLICES=6`, dynamically trimmed to `3` on non-UGC/non-release-notes/non-rule-timeline pages and `2` on compact medal/census tables. |
+| `slice_id` | `string` | `1..200` chars, compact deterministic URL-safe hash (`<kind_initial>-<sha1_10>`, 12 chars). |
 | `kind` | `string` | Strictly `"section"`, `"table"`, or `"chart"`. |
-| `title` | `string` | Provenance-prefixed concise title (`<= 110` chars). |
+| `title` | `string` | Provenance-prefixed concise title (`<= 72` chars on non-UGC/non-release/non-rule pages, `<= 110` otherwise). |
 | `tokens` | `integer` | Non-negative estimated token count. |
 | `warnings` | `array` | Always present (may be `[]`). |
 
@@ -140,7 +140,7 @@ Returns the standalone content of a slice previously returned by `/inspect` (als
 {
   "contract": "agent-search/1",
   "url": "https://example.org/report",
-  "slice_id": "t-benchmark-results-a1b2c3d4e5"
+  "slice_id": "t-a1b2c3d4e5"
 }
 ```
 
@@ -148,7 +148,7 @@ Returns the standalone content of a slice previously returned by `/inspect` (als
 
 ```json
 {
-  "slice_id": "t-benchmark-results-a1b2c3d4e5",
+  "slice_id": "t-a1b2c3d4e5",
   "kind": "table",
   "content": "Table: Benchmark results | Units: (measured in ms) | Date: 2026-10-12\nQueue: Queue C | Median: 1.8 ms | p95: 4.2 ms\nFootnote: Single-node run.",
   "date": "2026-10-12",
@@ -214,6 +214,6 @@ These routes support the X-Ray UI, health probes, and local corpus serving witho
 |---|---|---|---|
 | `account` shape & logging | "shape undocumented: log it, redacted" | `{username, password, login_url, cookie}`; **do not log it** | Never logs any field; records `account_present: bool` only. |
 | Warning code for locked pages | "say `locked` in warnings" | Fixed enum without `"locked"` | Uses `code: "login_required"` with `"locked"` in `detail`. |
-| `/inspect` outline count | `<= 8` | `<= 200` | Default `8` (`MAX_OUTLINE_SLICES`, configurable up to `200`). |
+| `/inspect` outline count | `<= 8` | `<= 200` | Default `6` (`MAX_OUTLINE_SLICES`, configurable up to `200`; trimmed to `3` on prose/table pages without UGC/release notes/rule timelines, `2` on compact medal/census tables). |
 | `why` length | `< 100` chars | `<= 300` chars | Enforced `<= 99` chars (`MAX_WHY_CHARS`). |
 | `kind` enum | typed slices | `"section" \| "table" \| "chart"` | Strictly those 3 values. |
