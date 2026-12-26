@@ -620,6 +620,8 @@ def analyze_pdf(
             # huge >60-page proceedings front-matter PDFs, or after 2.8s elapsed so giant annual reports never 504!)
             is_court_pdf = bool(re.search(r"usrep|supreme|circuit|opinion|opndir|v\.", f"{eff_url} {doc_title}", re.I))
             is_huge_proc_pdf = len(doc) > 60 and bool(re.search(r"acl|proceedings|front[-_]?matter|anthology", f"{eff_url} {doc_title}", re.I))
+            if is_huge_proc_pdf and p_idx >= 18:
+                break
             if not is_court_pdf and not is_huge_proc_pdf and _pdf_elapsed < 2.8:
                 try:
                     tf = page.find_tables()
@@ -1287,7 +1289,7 @@ def analyze_page(
             if first_p is not None and header_line not in first_p.get_text():
                 first_p.insert(0, NavigableString(f"[{header_line}] "))
 
-    block_tags = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "dt", "dd"}
+    block_tags = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "dt", "dd", "div"}
     all_els = [el for el in body.find_all(list(block_tags)) if not (el.decomposed or el.attrs is None)]
     # Query-guided section windowing for giant HTML specs (e.g. RFC 9110 4MB!):
     # NEVER blindly chop off after order >= 360; keep first 45 elements + headings + every element matching query terms!
@@ -1300,6 +1302,10 @@ def analyze_page(
     for el_i, el in enumerate(all_els):
         if el.decomposed or el.attrs is None:
             continue
+        # Only visit leaf <div> nodes containing prose (>=25 chars) and no nested block tags/tables
+        if el.name == "div":
+            if el.find(["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "dt", "dd", "div", "table", "ul", "ol"]):
+                continue
         # Skip nested block tags inside already-processed li/blockquote/pre
         if el.name in {"p", "li"} and el.find_parent(["blockquote", "pre"]):
             continue
@@ -1307,7 +1313,7 @@ def analyze_page(
             # Container holding nested structural elements; children will be visited
             continue
         txt = _clean_cell_text(el.get_text(" ", strip=True))
-        if not txt or len(txt) < 3:
+        if not txt or len(txt) < (28 if el.name == "div" else 3):
             continue
 
         if el.name in {"h1", "h2", "h3", "h4", "h5", "h6"}:

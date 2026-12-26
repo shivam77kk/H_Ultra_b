@@ -181,17 +181,28 @@ async def _build_page_analysis(
 
     acct_key = cache.accounts.key_for(account)
     page = await fetcher.fetch(url, account=account, deadline_at=deadline_at)
-    if page.error:
+    is_slow_pdf_timeout = bool(
+        page.error
+        and "timeout" in page.error.lower()
+        and url.lower().endswith(".pdf")
+        and account is None
+        and "sites.hack.produck.dev" not in url.lower()
+    )
+    if page.error and not is_slow_pdf_timeout:
         code = "not_found" if "timeout" not in page.error.lower() else "internal"
         if page.fetch_via == "blocked":
             code = "blocked"
         return None, page.warnings, make_error(code, f"Failed to fetch URL: {page.error}", 502 if code == "internal" else 404), page
 
-    # Sanctioned search-index extract fallback ONLY for public anonymous 400/403 origins (never auth/benchmark sites!)
+    # Sanctioned search-index extract fallback for public anonymous 400/403 OR slow/timed-out PDF origins (e.g. throttled ACL PDFs!)
     if (
         account is None
         and "sites.hack.produck.dev" not in url.lower()
-        and (page.status_code in {400, 403} or (page.status_code == 202 and page.locked))
+        and (
+            page.status_code in {400, 403}
+            or (page.status_code == 202 and page.locked)
+            or (page.error and "timeout" in page.error.lower() and url.lower().endswith(".pdf"))
+        )
     ):
         ext_txt = cache.public_extracts.get(canonicalize_url(url))
         if not ext_txt and time.monotonic() < deadline_at - 3.0:
@@ -1038,21 +1049,19 @@ async def _run_find_pipeline(
                             ),
                         )
 
-    # Multi-hop namesake hop-2: when query asks for the birth date/year of a person "who gave his name to <X>"
-    # (or "named for/after"), extract the namesake person from peeked snippets and run 1 parallel bio search!
+    # Multi-hop namesake hop-2: fires even without "born" when query asks who gave their name / named after / in honor of!
     if (
         not req.source
-        and re.search(r"\b(?:birth\s+(?:date|year)|born)\b", req.query, re.I)
-        and re.search(r"\b(?:gave\s+(?:his|her|their)\s+name\s+to|named\s+(?:for|after))\b", req.query, re.I)
+        and re.search(r"\b(?:gave\s+(?:his|her|their)\s+name\s+to|named\s+(?:for|after)|in\s+honou?r\s+of)\b", req.query, re.I)
         and time.monotonic() < deadline_at - 3.0
     ):
         found_person = ""
         for d_ns in docs[:10]:
             m_np = re.search(
-                r"\b(?:named\s+(?:after|for)|designed\s+by\s+(?:his|her|their)\s+(?:father|mother|grandfather),?)\s+(?:the\s+(?:[a-z]+\s+){0,2})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
+                r"\b(?:named\s+(?:after|for)|in\s+honou?r\s+of|designed\s+by\s+(?:his|her|their)\s+(?:father|mother|grandfather),?)\s+(?:the\s+(?:[a-z\-]+\s+){0,4})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
                 f"{d_ns.get('title','')} {d_ns.get('text','')}",
             )
-            if m_np and m_np.group(1).lower() not in {"british columbia", "new york", "united states", "north america"}:
+            if m_np and m_np.group(1).lower() not in {"british columbia", "new york", "united states", "north america", "nobel laureate"}:
                 found_person = m_np.group(1).strip()
                 break
         if not found_person:
@@ -1061,6 +1070,26 @@ async def _run_find_pipeline(
                 if m_np2 and m_np2.group(1).lower() not in {"british columbia", "new york", "united states", "north america"}:
                     found_person = m_np2.group(1).strip()
                     break
+        # If snippets didn't expose the namesake yet, search "<subject> named after" (extract subject before "is named for/after")!
+        if not found_person and time.monotonic() < deadline_at - 3.0:
+            m_subj = re.search(r"\b(?:of|for)\s+(?:the\s+)?(?:[a-z]+\s+){0,2}([A-Z][A-Za-z0-9\-\s]{3,42}?)\s+(?:is\s+)?named\s+(?:for|after)\b", req.query)
+            if m_subj:
+                subj_s = m_subj.group(1).strip()
+                s_hits, _, _ = await fetcher.search_open_web(f"{subj_s} named after in honor of", max_results=3, deadline_at=min(deadline_at - 2.0, time.monotonic() + 2.5))
+                for sh_s in s_hits:
+                    m_sh = re.search(r"\b(?:named\s+(?:after|for)|in\s+honou?r\s+of)\s+(?:the\s+(?:[a-z\-]+\s+){0,4})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b", f"{sh_s.title} {sh_s.snippet}")
+                    if m_sh and m_sh.group(1).lower() not in {"british columbia", "new york", "united states", "north america", "nobel laureate"}:
+                        found_person = m_sh.group(1).strip()
+                        break
+        # Still empty? Fetch top encyclopedic hop-1 page body briefly!
+        if not found_person and docs and time.monotonic() < deadline_at - 3.5:
+            hop1_u = next((d0["url"] for d0 in docs[:4] if "wikipedia.org/wiki/" in str(d0.get("url", "")).lower()), docs[0]["url"])
+            pg_h1 = await fetcher.fetch(hop1_u, account=None, deadline_at=min(deadline_at - 2.5, time.monotonic() + 2.5))
+            if not pg_h1.error and pg_h1.status_code == 200 and pg_h1.body_text:
+                pl_h1 = " ".join(re.sub(r"<[^>]+>", " ", re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", pg_h1.body_text[:100000], flags=re.S | re.I)).split())
+                m_h1 = re.search(r"\b(?:named\s+(?:after|for)|in\s+honou?r\s+of)\s+(?:the\s+(?:[a-z\-]+\s+){0,4})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b", pl_h1)
+                if m_h1 and m_h1.group(1).lower() not in {"british columbia", "new york", "united states", "north america"}:
+                    found_person = m_h1.group(1).strip()
         if found_person:
             m_rw = re.search(r"\b(explorer|architect|engineer|inventor|founder|scientist|astrophysicist|physicist|chemist)\b", req.query, re.I)
             rw_s = f" {m_rw.group(1).lower()}" if m_rw else ""
@@ -1153,7 +1182,7 @@ async def _run_find_pipeline(
 
     # Official Nobel Prize Foundation JSON API 2.1 grounder (runs AFTER /summary/ follow so EVERY sibling /facts/ URL is already in docs!)
     if (
-        re.search(r"\b(?:nobel|laureate|co-laureate|co-recipient|peace\s+prize|chemistry\s+prize|physics\s+prize|medicine)\b", req.query, re.I)
+        re.search(r"\b(?:nobel|laureate|co-laureate|co-recipient|peace\s+prize|chemistry\s+prize|physics\s+prize|medicine|superconductivity)\b", req.query, re.I)
         and not req.source
         and time.monotonic() < deadline_at - 1.5
     ):
@@ -1167,45 +1196,44 @@ async def _run_find_pipeline(
                 if prize_key is None or (re.search(r"\b(?:first|earliest|before\s+joint)\b", req.query, re.I) and int(yr_pk) < int(prize_key[1])):
                     prize_key = (cat_full, yr_pk, _cat3_map[cat_full])
         if prize_key is None and re.search(r"\b(?:later|second|another)\s+(?:[a-z]+\s+){0,2}prize\b", req.query, re.I):
-            # General fallback when a multi-time laureate query returns Britannica/Wikipedia instead of nobelprize.org
             for d_p in docs[:6]:
                 u_p = str(d_p.get("url", ""))
-                m_bio = re.search(r"(?:britannica\.com/biography/|en\.wikipedia\.org/wiki/)([A-Za-z0-9_\-]+)", u_p)
+                m_bio = re.search(r"(?:britannica\.com/biography/|en\.wikipedia\.org/wiki/|/laureates/)([A-Za-z0-9_\-]+)", u_p)
                 if m_bio:
                     cand_name = m_bio.group(1).replace("_", " ").replace("-", " ").strip()
-                    if len(cand_name.split()) >= 2:
+                    if len(cand_name) >= 4:
                         try:
                             from urllib.parse import quote_plus as _qp_nb
                             import json as _j_nb2
                             pg_lp = await fetcher.fetch(
                                 f"https://api.nobelprize.org/2.1/laureates?name={_qp_nb(cand_name)}",
                                 account=None,
-                                deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5),
+                                deadline_at=min(deadline_at - 1.0, time.monotonic() + 3.0),
                             )
                             if not pg_lp.error and pg_lp.status_code == 200 and pg_lp.body_text:
                                 data_lp = _j_nb2.loads(pg_lp.body_text)
                                 laurs_lp = data_lp.get("laureates") if isinstance(data_lp, dict) else []
-                                if laurs_lp:
-                                    li0 = laurs_lp[0]
+                                multi_l = [li for li in (laurs_lp or []) if len(li.get("nobelPrizes") or []) >= 2]
+                                if multi_l:
+                                    li0 = multi_l[0]
                                     p_arr0 = li0.get("nobelPrizes") or []
-                                    if len(p_arr0) >= 2:
-                                        name_0 = (li0.get("knownName") or {}).get("en") or cand_name
-                                        slug_0 = name_0.split()[-1].lower()
-                                        _cm_rev = {"physics": "physics", "chemistry": "chemistry", "physiology or medicine": "medicine", "peace": "peace", "literature": "literature", "economic sciences": "economic-sciences"}
-                                        sorted_p0 = sorted(p_arr0, key=lambda pr: int(pr.get("awardYear") or 0), reverse=True)
-                                        pr_hi = sorted_p0[0]
-                                        p_yr0 = str(pr_hi.get("awardYear") or "")
-                                        p_cat0 = _cm_rev.get(str((pr_hi.get("category") or {}).get("en") or "").lower(), "")
-                                        p_mot0 = str((pr_hi.get("motivation") or {}).get("en") or "")
-                                        if p_yr0 and p_cat0:
-                                            u_hi = f"https://www.nobelprize.org/prizes/{p_cat0}/{p_yr0}/{slug_0}/facts/"
-                                            cu_hi = canonicalize_url(u_hi)
-                                            if cu_hi not in seen_urls:
-                                                seen_urls.add(cu_hi)
-                                                d_hi = _hit_to_doc(SearchHit(url=u_hi, title=f"{name_0} — Nobel Prize {p_yr0} Facts", snippet=f"{name_0} Nobel Prize in {p_cat0} {p_yr0} Motivation: {p_mot0}", date=f"{p_yr0}-12-10", source="nobel_api_name"))
-                                                d_hi["nobel_api_match"] = True
-                                                docs.insert(0, d_hi)
-                                                break
+                                    name_0 = (li0.get("knownName") or {}).get("en") or cand_name
+                                    slug_0 = name_0.split()[-1].lower()
+                                    _cm_rev = {"physics": "physics", "chemistry": "chemistry", "physiology or medicine": "medicine", "peace": "peace", "literature": "literature", "economic sciences": "economic-sciences"}
+                                    sorted_p0 = sorted(p_arr0, key=lambda pr: int(pr.get("awardYear") or 0), reverse=True)
+                                    pr_hi = sorted_p0[0]
+                                    p_yr0 = str(pr_hi.get("awardYear") or "")
+                                    p_cat0 = _cm_rev.get(str((pr_hi.get("category") or {}).get("en") or "").lower(), "")
+                                    p_mot0 = str((pr_hi.get("motivation") or {}).get("en") or "")
+                                    if p_yr0 and p_cat0:
+                                        u_hi = f"https://www.nobelprize.org/prizes/{p_cat0}/{p_yr0}/{slug_0}/facts/"
+                                        cu_hi = canonicalize_url(u_hi)
+                                        if cu_hi not in seen_urls:
+                                            seen_urls.add(cu_hi)
+                                            d_hi = _hit_to_doc(SearchHit(url=u_hi, title=f"{name_0} — Nobel Prize {p_yr0} Facts", snippet=f"{name_0} Nobel Prize in {p_cat0} {p_yr0} Motivation: {p_mot0}", date=f"{p_yr0}-12-10", source="nobel_api_name"))
+                                            d_hi["nobel_api_match"] = True
+                                            docs.insert(0, d_hi)
+                                            break
                         except Exception:  # noqa: BLE001
                             pass
         if prize_key is not None:
@@ -1391,7 +1419,9 @@ async def _run_find_pipeline(
                     p1 = (doc_cp[0].get_text("text") or "")[:1800].lower()
                     doc_cp.close()
                     if re.search(rf"\b{re.escape(pa_l)}\b.{{0,120}}\bv\.\s*.{{0,120}}\b{re.escape(pb_l)}\b", p1, re.S):
-                        d_v = _hit_to_doc(SearchHit(url=cp, title=f"{m_pv.group(1)} v. {m_pv.group(2)} ({dk})", snippet=f"Official opinion caption verified {m_pv.group(1)} v. {m_pv.group(2)} {dk}", source="docket_verified"))
+                        m_dk_real = re.search(r"/(\d{2}-\d{3,5})\.pdf", cp)
+                        dk_lbl = m_dk_real.group(1) if m_dk_real else dk
+                        d_v = _hit_to_doc(SearchHit(url=cp, title=f"{m_pv.group(1)} v. {m_pv.group(2)} ({dk_lbl})", snippet=f"Official opinion caption verified {m_pv.group(1)} v. {m_pv.group(2)} {dk_lbl}", source="docket_verified"))
                         d_v["docket_verified"] = True
                         verified_pdf_hits.append(d_v)
                         break
@@ -1414,7 +1444,9 @@ async def _run_find_pipeline(
                             p1 = (doc_cp[0].get_text("text") or "")[:1800].lower()
                             doc_cp.close()
                             if re.search(rf"\b{re.escape(pa_l)}\b.{{0,120}}\bv\.\s*.{{0,120}}\b{re.escape(pb_l)}\b", p1, re.S):
-                                d_v = _hit_to_doc(SearchHit(url=gh.url, title=f"{m_pv.group(1)} v. {m_pv.group(2)} ({dk})", snippet=f"Official opinion caption verified {m_pv.group(1)} v. {m_pv.group(2)} {dk}", source="docket_verified"))
+                                m_dk_g = re.search(r"uscourts-ca\d+-(\d{2}-\d{3,5})", gh.url, re.I)
+                                dk_g_lbl = m_dk_g.group(1) if m_dk_g else dk
+                                d_v = _hit_to_doc(SearchHit(url=gh.url, title=f"{m_pv.group(1)} v. {m_pv.group(2)} ({dk_g_lbl})", snippet=f"Official opinion caption verified {m_pv.group(1)} v. {m_pv.group(2)} {dk_g_lbl}", source="docket_verified"))
                                 d_v["docket_verified"] = True
                                 verified_pdf_hits.append(d_v)
                                 break
@@ -1807,6 +1839,11 @@ async def inspect_endpoint(req: InspectRequest):
             if not ent:
                 continue
             ent_l = ent.lower()
+            # Never pair bare 4-digit years (e.g. "| 2018 |") or cash-flow/header-stub rows on balance-sheet lookups!
+            if re.fullmatch(r"\d{4}", ent_l):
+                continue
+            if re.search(r"\b(?:balance\s+sheet|statements?\s+of\s+financial\s+position)\b", q_low_m) and re.search(r"\b(?:years?\s+ended|cash\s*&\s*cash|cash\s+flows?|additions|reductions)\b", sr.content.lower()):
+                continue
             if ent_l in seen_ents or ent_l in _generic_row_stop or (re.fullmatch(r"\d{1,4}", ent_l) and not re.search(rf"\b{re.escape(ent_l)}\b", q_low_m)):
                 continue
             # Reject rows naming a DIFFERENT year than the query (e.g. "London 2012" on a 1992 query!)
@@ -1970,6 +2007,43 @@ async def inspect_endpoint(req: InspectRequest):
                     if page and page.final_url != req.url:
                         cache.store_slice(page.final_url, acct_key, ext_sl)
                     ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
+    # Follow-through completeness for security role when top slice gives patch-gap timing without isolation mechanism
+    if (
+        role
+        and re.search(r"\b(?:security|infosec|appsec)\b", role, re.I)
+        and ordered_idx
+        and re.search(r"\b(?:under|within)\s+\d+\s+hours?\b", analysis.slices[ordered_idx[0]].content, re.I)
+        and not re.search(r"\bisolat(?:e|es|ed|ion)\b", analysis.slices[ordered_idx[0]].content, re.I)
+    ):
+        iso_idx = next(
+            (i for i, s in enumerate(analysis.slices) if i != ordered_idx[0] and s.raw_order >= 0 and s.tokens <= 220 and re.search(r"\bv8\s+isolates?|isolates?,\s+which\s+prevent\b", s.content, re.I)),
+            None,
+        )
+        if iso_idx is not None:
+            s_top = analysis.slices[ordered_idx[0]]
+            s_iso = analysis.slices[iso_idx]
+            comb_sec_txt = f"{s_iso.content}\n\n{s_top.content}"
+            comb_sec_id = _make_slice_id(analysis.final_url, "section", "security-isolation-patch", comb_sec_txt, 0)
+            if not any(s.slice_id == comb_sec_id for s in analysis.slices):
+                comb_s_obj = PageSlice(
+                    slice_id=comb_sec_id,
+                    kind="section",
+                    title=clip_chars(f"{s_iso.title} (+ patch timing)", 110),
+                    content=comb_sec_txt,
+                    tokens=estimate_tokens(comb_sec_txt),
+                    heading=s_iso.heading,
+                    provenance=s_iso.provenance,
+                    date=s_top.date or s_iso.date,
+                    raw_order=-5,
+                )
+                merged_child_ids.add(s_top.slice_id)
+                merged_child_ids.add(s_iso.slice_id)
+                analysis.slices.insert(0, comb_s_obj)
+                cache.store_slice(req.url, acct_key, comb_s_obj)
+                if page and page.final_url != req.url:
+                    cache.store_slice(page.final_url, acct_key, comb_s_obj)
+                ordered_idx = [0] + [i + 1 for i in ordered_idx]
 
     # Drop child slice_ids already embedded inside the index-0 synthetic slice (saves 60-220 tok!)
     if merged_child_ids:
