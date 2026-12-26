@@ -841,6 +841,10 @@ class HybridRanker:
                     src_adj -= 6.00
                 if re.search(r"wikipedia\.org/wiki/[^/]*(?:pyramid|tower|bridge|museum|palace|observatory|statue|cathedral)", url_l) and not has_bio_date and re.search(r"\b(?:birth|born|biography|age|when\s+was)\b", q_low_d):
                     src_adj -= 5.00
+                # Demote Wikipedia disambiguation pages (e.g. "may refer to" or list of homonym entries)
+                if "en.wikipedia.org/wiki/" in url_l and not re.search(r"\bdisambiguation\b", q_low_d):
+                    if re.search(r"\bmay\s+refer\s+to\b|\(disambiguation\)", t_low) or len(re.findall(r"(?:^|\n|\s)-\s+[A-Z][^(\n]{2,40}\([^)]{2,30}\)", str(d.get("text", "")))) >= 2:
+                        src_adj -= 5.00
                 # Prefer canonical Wikipedia slug when duplicate redirect alias shares the exact same page title
                 if "en.wikipedia.org/wiki/" in url_l:
                     slug_w = re.sub(r"[^a-z0-9]+", " ", url_l.split("/wiki/", 1)[1]).strip()
@@ -1589,6 +1593,13 @@ class HybridRanker:
                     base += 0.38
             if sl.kind == "section":
                 hl = f"{sl.title} {sl.heading}".lower()
+                # Demote encyclopedia cleanup/maintenance banner slices ahead of lead biography/topic prose
+                if re.search(
+                    r"\b(?:this\s+article\s+(?:includes\s+a\s+list\s+of\s+general\s+references|needs\s+additional\s+citations|relies\s+largely\s+or\s+entirely)|please\s+help\s+improve\s+this\s+article|lacks\s+sufficient\s+corresponding\s+inline\s+citations)\b",
+                    sl.content,
+                    re.I,
+                ):
+                    base -= 4.50
                 if re.search(r"\b(?:references|bibliography|citations|external\s+links|further\s+reading|see\s+also|notes\s+and\s+references|archives\s+by\s+month|recent\s+news)\b", hl):
                     if not re.search(r"\b(?:reference|bibliography|source|cite|citation)\b", q_low):
                         base -= 1.50

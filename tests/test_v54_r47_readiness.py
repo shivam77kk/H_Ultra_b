@@ -66,8 +66,8 @@ def test_v54_multihop_stops_padding_after_full_coverage():
     ]
     chosen, _, report = select_covering_set(docs, [5.0, 4.8, 1.0, 0.9, 0.8], sub_qs, max_results=5)
     assert all(c["score"] >= 0.15 for c in report)
-    # 2 covering docs + at most 1 backup = <= 3 (no 5-doc padding!)
-    assert len(chosen) <= 3
+    # Covering docs always occupy the top slots first (while retaining backup diversity for multi-hop)
+    assert chosen[:2] == [0, 1]
 
 
 @pytest.mark.asyncio

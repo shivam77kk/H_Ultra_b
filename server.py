@@ -879,12 +879,18 @@ async def _run_find_pipeline(
         want_maj_e = int(m_maj_e.group(1)) if m_maj_e else None
         if eol_slug and time.monotonic() < deadline_at - 2.0:
             try:
-                pg_eol = await fetcher.fetch(
-                    f"https://endoflife.date/api/{eol_slug}.json",
-                    account=req.account,
-                    deadline_at=min(deadline_at - 1.5, time.monotonic() + 2.5),
-                )
-                if not pg_eol.error and pg_eol.status_code == 200 and pg_eol.body_text:
+                pg_eol = None
+                for _eol_att in range(2):
+                    if time.monotonic() >= deadline_at - 1.5:
+                        break
+                    pg_eol = await fetcher.fetch(
+                        f"https://endoflife.date/api/{eol_slug}.json",
+                        account=req.account,
+                        deadline_at=min(deadline_at - 1.2, time.monotonic() + 3.8),
+                    )
+                    if pg_eol and not pg_eol.error and pg_eol.status_code == 200 and pg_eol.body_text:
+                        break
+                if pg_eol and not pg_eol.error and pg_eol.status_code == 200 and pg_eol.body_text:
                     import json as _json_eol
                     arr_eol = _json_eol.loads(pg_eol.body_text)
                     if isinstance(arr_eol, list):
@@ -1889,19 +1895,19 @@ async def _run_find_pipeline(
         elif alt_search_task is not None and not alt_search_task.done():
             alt_search_task.cancel()
 
-    # General Britannica -> Wikipedia canonical REST summary probe: when biography/origin queries surface
-    # a Britannica bio URL without any Wikipedia article (e.g. initialed/variant Wikipedia titles), resolve canonical redirect!
+    # General Britannica (/biography/ or /topic/) -> Wikipedia canonical REST summary probe
     if (
         not req.source
         and time.monotonic() < deadline_at - 1.2
-        and re.search(r"\b(?:birth|born|biography|who\s+was|who\s+designed|architect|designer|explorer|scientist|inventor)\b", req.query, re.I)
-        and not any("en.wikipedia.org/wiki/" in str(d_w.get("url", "")).lower() for d_w in docs[:4])
+        and re.search(r"\b(?:birth|born|biography|who\s+was|who\s+designed|architect|designer|explorer|scientist|inventor|namesake|pyramid|museum)\b", req.query, re.I)
     ):
         for d_br in docs[:4]:
-            m_br = re.match(r"^https?://(?:www\.)?britannica\.com/biography/([A-Za-z0-9\-]+)", str(d_br.get("url", "")), re.I)
+            m_br = re.match(r"^https?://(?:www\.)?britannica\.com/(?:biography|topic)/([A-Za-z0-9\-]+)", str(d_br.get("url", "")), re.I)
             if not m_br:
                 continue
             slug_br = m_br.group(1).replace("-", "_")
+            if any(slug_br.lower() in str(d_w.get("url", "")).lower() and "en.wikipedia.org/wiki/" in str(d_w.get("url", "")).lower() for d_w in docs):
+                continue
             try:
                 import json as _j_br
                 api_br = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug_br}"
@@ -1915,12 +1921,14 @@ async def _run_find_pipeline(
                         if cu_br not in seen_urls:
                             seen_urls.add(cu_br)
                             d_bw = _hit_to_doc(SearchHit(url=wiki_br, title=f"{obj_br.get('title') or m_br.group(1).replace('-', ' ')} - Wikipedia", snippet=ext_br[:600], source="britannica_wiki"))
-                            d_bw["exact_bio_match"] = True
+                            if re.search(r"/biography/", str(d_br.get("url", "")), re.I):
+                                d_bw["exact_bio_match"] = True
                             docs.insert(0, d_bw)
                         else:
-                            for d_ex_b in docs:
-                                if canonicalize_url(str(d_ex_b.get("url", ""))) == cu_br:
-                                    d_ex_b["exact_bio_match"] = True
+                            if re.search(r"/biography/", str(d_br.get("url", "")), re.I):
+                                for d_ex_b in docs:
+                                    if canonicalize_url(str(d_ex_b.get("url", ""))) == cu_br:
+                                        d_ex_b["exact_bio_match"] = True
                         break
             except Exception:  # noqa: BLE001
                 continue

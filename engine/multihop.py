@@ -267,12 +267,8 @@ def select_covering_set(
                 {"sub_question": sq.query, "label": sq.label, "url": None, "title": "", "date": None, "score": 0.0}
             )
 
-    # Step 2: fill remaining slots with MMR diversity (stop padding after full sub-question coverage)
-    all_covered = bool(coverage_report) and all(c["score"] >= 0.15 for c in coverage_report)
-    if all_covered:
-        cap = min(len(selected) + 1, max(max_results, len(selected)), 10, n)
-    else:
-        cap = min(max(max_results, len(selected)), 10, n)
+    # Step 2: fill remaining slots with MMR diversity
+    cap = min(max(max_results, len(selected)), 10, n)
     remaining = [i for i in range(n) if i not in selected]
     if remaining and len(selected) < cap:
         rel = {i: base_scores[i] for i in remaining}
