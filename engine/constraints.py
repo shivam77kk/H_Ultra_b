@@ -178,13 +178,15 @@ def rewrite_search_query(query: str) -> str:
     if re.search(r"\b(?:back(?:s|ed)?\s+the\s+claim|support(?:s)?\s+or\s+contradict|cites?\s+)", q, re.I):
         q = re.sub(r'["“][^"”]{20,}["”]', " ", q)
         q = re.sub(r"\b(?:a\s+(?:brief|filing)\s+cites?|for\s+this\s+claim\s*:?)\b", " ", q, flags=re.I)
+    # Strip trailing formatting sentence after '?'
+    q = re.sub(r"\?\s*(?:answer|give|use|quote|cite|label|report|list|state|explain|return|include|don['’]t)\b.*$", "", q, flags=re.I | re.S)
     q = _INSTRUCTION_TAIL_RE.sub(" ", q)
-    # Strip trailing boilerplate questions/commands
-    q = re.sub(r"\b(?:per|from|in|on|using)\s+the\b", " ", q, flags=re.I)
+    # Remove filler lead-in words
+    q = re.sub(r"^\s*(?:per|from|in|on|using|as\s+of)\s+", "", q, flags=re.I)
+    q = re.sub(r"\b(?:what\s+(?:was|were|is|are|number\s+is\s+in|amount\s+is\s+on)|how\s+many|when\s+(?:were|did)|the\s+one\s+before\s+it)\b", " ", q, flags=re.I)
     q = re.sub(r"[?!]+", " ", q)
     q = re.sub(r"\s+", " ", q).strip(" ,;:-.")
-    # Bound length to ~14 high-signal words (optimal for Tavily/Serper/Brave/You.com)
     words = q.split()
-    if len(words) > 16:
-        words = words[:16]
+    if len(words) > 14:
+        words = words[:14]
     return " ".join(words) or query.strip()

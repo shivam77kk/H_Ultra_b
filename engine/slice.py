@@ -161,19 +161,18 @@ def _split_header_body(table: Tag, grid: list[list[str]]) -> tuple[list[str], li
     if thead:
         n_hdr = len([tr for tr in thead.find_all("tr", recursive=False) if _clean_cell_text(tr.get_text())])
     else:
-        # Check leading rows that are mostly <th> or contain year/date headers without body numbers
+        # Check leading rows that are mostly <th> (never swallow a <td> body row containing versions/numbers!)
         for r_idx, tr in enumerate(table.find_all("tr")[:4]):
             ths = tr.find_all("th", recursive=False)
             tds = tr.find_all("td", recursive=False)
             txt = _clean_cell_text(tr.get_text(" ", strip=True))
             if not txt:
                 continue
-            if ths and len(ths) >= len(tds):
+            if ths and len(ths) >= len(tds) and not (r_idx >= 1 and re.search(r"\b\d+\.\d+\b", txt)):
                 n_hdr = r_idx + 1
-            elif r_idx < 2 and re.search(r"\b(19|20)\d{2}\b", txt) and not re.search(r"\$\s*\d{2,}", txt):
+            elif r_idx < 2 and re.search(r"\b(19|20)\d{2}\b", txt) and not tds and not re.search(r"\$\s*\d{2,}", txt):
                 n_hdr = r_idx + 1
             elif r_idx == 0 and len(grid) > 1:
-                # Default: first row is header unless it starts with a numeric row
                 first_vals = grid[0][1:]
                 if first_vals and not any(_NUM_CELL_RE.match(v.replace("$", "")) for v in first_vals if v):
                     n_hdr = 1

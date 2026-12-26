@@ -305,6 +305,12 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
         found, w, backend_used = await fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at)
         warnings.extend(w)
         _add_hits(found)
+        # Role-intent discovery (B9): when reader role is supplied, fetch role-focused hits concurrently!
+        if req.role and req.role.strip() and time.monotonic() < deadline_at - 5.0:
+            role_res = await fetcher.search_open_web(
+                f"{req.query} {req.role.strip()}", max_results=6, deadline_at=deadline_at
+            )
+            _add_hits(role_res[0])
         if multi and len(sub_qs) > 1 and time.monotonic() < deadline_at - 4.5:
             tasks = [
                 fetcher.search_open_web(sq.query, max_results=5, deadline_at=deadline_at)
@@ -315,14 +321,14 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
                     _add_hits(res[0])
 
     # Cap candidate URLs fetched per /find to stay comfortably inside 20 s
-    fetch_targets = hits[:12]
+    fetch_targets = hits[:8]
     docs: list[dict[str, Any]] = []
     fetched_htmls: list[tuple[str, str]] = []
     used_partial = False
 
     async def _fetch_and_summarize(hit: SearchHit) -> Optional[dict[str, Any]]:
         nonlocal used_partial
-        if time.monotonic() >= deadline_at - 2.0:
+        if time.monotonic() >= deadline_at - 4.0:
             used_partial = True
             return {
                 "url": hit.url,
@@ -335,7 +341,9 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
                 "rule_events": [],
                 "full_tokens": estimate_tokens(hit.snippet),
             }
-        pg = await fetcher.fetch(hit.url, account=req.account, deadline_at=deadline_at)
+        # Per-candidate timeout cap inside /find so one slow host never stalls the whole call
+        cand_deadline = min(deadline_at - 3.0, time.monotonic() + 5.5)
+        pg = await fetcher.fetch(hit.url, account=req.account, deadline_at=cand_deadline)
         if pg.error or (not pg.body_text and not pg.raw_bytes):
             return {
                 "url": hit.url,
@@ -348,17 +356,35 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
                 "rule_events": [],
                 "full_tokens": 0,
             }
-        analysis = await asyncio.to_thread(
-            analyze_page,
-            pg.body_text,
-            hit.url,
-            final_url=pg.final_url,
-            content_type=pg.content_type,
-            extra_json_payloads=pg.extra_json,
-            extra_warnings=pg.warnings,
-            query_as_of=qt.as_of,
-            raw_bytes=pg.raw_bytes,
-        )
+        try:
+            analysis = await asyncio.wait_for(
+                asyncio.to_thread(
+                    analyze_page,
+                    pg.body_text,
+                    hit.url,
+                    final_url=pg.final_url,
+                    content_type=pg.content_type,
+                    extra_json_payloads=pg.extra_json,
+                    extra_warnings=pg.warnings,
+                    query_as_of=qt.as_of,
+                    raw_bytes=pg.raw_bytes,
+                ),
+                timeout=max(1.5, min(4.0, deadline_at - time.monotonic() - 2.5)),
+            )
+        except Exception:  # noqa: BLE001
+            used_partial = True
+            return {
+                "url": pg.final_url or hit.url,
+                "raw_url": hit.url,
+                "title": hit.title,
+                "date": hit.date,
+                "text": hit.snippet or hit.title,
+                "provenance": "general",
+                "spoofed_ugc": False,
+                "locked": False,
+                "rule_events": [],
+                "full_tokens": 0,
+            }
         # Determine dominant provenance (if all slices are UGC, treat page as UGC!)
         provs = [s.provenance for s in analysis.slices]
         has_official = any(p in {"official", "official-opinion", "measured-report"} for p in provs)
@@ -407,22 +433,22 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
 
     # Follow amendment/edition links (temporal) or multi-hop links up to max_hops=2
     hop_followed: list[dict[str, Any]] = []
-    if (qt.as_of or qt.wants_latest or qt.wants_prior_edition) and fetched_htmls and time.monotonic() < deadline_at - 3.5:
+    if (qt.as_of or qt.wants_latest or qt.wants_prior_edition) and fetched_htmls and time.monotonic() < deadline_at - 6.0:
         t_links: list[str] = []
-        for f_url, f_html in fetched_htmls[:3]:
-            for lnk in discover_temporal_links(f_html, f_url, max_links=3):
+        for f_url, f_html in fetched_htmls[:2]:
+            for lnk in discover_temporal_links(f_html, f_url, max_links=2):
                 cu = canonicalize_url(lnk)
                 if cu not in seen_urls and lnk not in t_links:
                     seen_urls.add(cu)
                     t_links.append(lnk)
         if t_links:
-            extra_hits = [SearchHit(url=u, title=u, source="temporal_hop") for u in t_links[:4]]
+            extra_hits = [SearchHit(url=u, title=u, source="temporal_hop") for u in t_links[:2]]
             for r in await asyncio.gather(*[_bounded_fetch(h) for h in extra_hits], return_exceptions=True):
                 if isinstance(r, dict):
                     docs.append(r)
                     hop_followed.append({"url": r["url"], "reason": "temporal/edition link", "hop": 1})
 
-    if multi and sub_qs and fetched_htmls and time.monotonic() < deadline_at - 3.5:
+    if multi and sub_qs and fetched_htmls and time.monotonic() < deadline_at - 6.0:
         current_frontier = fetched_htmls[:4]
         for hop in range(1, settings.max_hops + 1):
             if time.monotonic() >= deadline_at - 3.0:
@@ -530,8 +556,12 @@ async def find_endpoint(req: FindRequest):
     if not req.query:
         return FindResponse(results=[]).model_dump()
 
-    deadline_at = time.monotonic() + settings.call_deadline_s
-    resp, meta = await _run_find_pipeline(req, deadline_at)
+    # Hard deadline guard: never exceed 20s contract limit
+    deadline_at = time.monotonic() + min(settings.call_deadline_s, 16.0)
+    try:
+        resp, meta = await asyncio.wait_for(_run_find_pipeline(req, deadline_at), timeout=16.5)
+    except asyncio.TimeoutError:
+        resp, meta = FindResponse(results=[]), {"partial": True, "timeout": True}
     payload = enforce_byte_cap_find(resp, settings.find_byte_cap)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     await recorder.record_event(

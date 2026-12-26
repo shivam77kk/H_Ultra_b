@@ -75,7 +75,8 @@ def assess_evidence(
 
     words = _WORD_RE.findall(sample.lower())
     is_stuffed = False
-    if len(words) >= 80:
+    # Official documentation, tables, and filings legitimately repeat column/field names
+    if len(words) >= 80 and provenance not in {"official", "official-opinion", "measured-report"}:
         ttr = len(set(words)) / len(words)
         freq: dict[str, int] = {}
         for w in words:

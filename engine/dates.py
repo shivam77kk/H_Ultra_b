@@ -384,12 +384,9 @@ def temporal_score_adjustment(
         elif doc_date:
             if doc_date <= qt.as_of:
                 delta += 0.08
-            else:
-                delta -= 0.35
+            elif qt.wants_latest:
+                delta -= 0.25
                 note = f"dated after {qt.as_of}"
-        # Also catch inline dates strictly after as_of inside version/release entries
-        if qt.wants_latest and doc_date and doc_date > qt.as_of:
-            delta -= 0.30
     elif qt.wants_latest or qt.wants_prior_edition:
         years = [int(y) for y in _YEAR_RE.findall(text[:800])]
         if doc_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", doc_date):

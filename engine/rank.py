@@ -12,7 +12,7 @@ from rank_bm25 import BM25Okapi
 
 from engine.config import settings
 from engine.constraints import constraint_score_adjustment, parse_query_constraints
-from engine.dates import QueryTemporal, parse_query_temporal, temporal_score_adjustment
+from engine.dates import QueryTemporal, extract_version_info, parse_query_temporal, temporal_score_adjustment
 from engine.tokens import clip_chars
 from engine.trust import assess_evidence, deduplicate_indices
 
@@ -407,6 +407,17 @@ class HybridRanker:
             # Temporal validity boost on slice text
             t_delta, _ = temporal_score_adjustment(sl.content, sl.date, qt)
             base += t_delta
+            # For "newest series / release" queries, prefer higher major.minor versions (excluding prereleases/patches if constrained)
+            if qt.wants_latest and qc.wants_initial_release:
+                vi = extract_version_info(f"{sl.title} {sl.content[:120]}")
+                if vi is not None:
+                    maj, mn, pat, is_pre = vi
+                    if is_pre and qc.exclude_prerelease:
+                        base -= 0.35
+                    elif pat > 0 and qc.exclude_patch:
+                        base -= 0.20
+                    else:
+                        base += min(0.30, maj * 0.03 + mn * 0.015)
             # Boost holding/deciding sentences when query looks like a claim check
             if re.search(r"\b(?:we\s+hold|we\s+conclude|there\s+is\s+no\s+constitutional\s+right|does\s+not\s+give|must\s+be\s+read\s+in\s+light\s+of|we\s+reject|decline\s+to|inherently\s+unequal|cannot\s+be\s+assured|must\s+be\s+accompanied|no\s+official\b.{0,40}\bcan\s+prescribe)\b", sl.content, re.I):
                 if re.search(r"\b(?:claim|support|contradict|opinion|court|decides?|amendment|brief|filing|majority)\b", q_low):

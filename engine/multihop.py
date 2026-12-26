@@ -12,13 +12,17 @@ from engine.tokens import clip_chars
 from engine.trust import mmr_diversify
 
 _MULTIHOP_CUE_RE = re.compile(
-    r"(?:\?\s+\S|\band\s+(?:how|what|when|who|where|which|the\s+year|the\s+difference)\b|"
+    r"(?:\band\s+(?:how|what|when|who|where|which|the\s+year|the\s+difference)\b|"
     r"\bhow\s+old\s+was\s+.+?\s+when\b|"
     r"\bwhen\s+the\s+(?:person|founder|author|explorer|creator|namesake|architect|designer)\b|"
     r"\bnamed\s+(?:after|for)\b|\bnamesake\b|\bdesigned\s+(?:the|by)\b|\barchitect\b|"
-    r"\bcompare\b|\bboth\b|\bminus\b|\bdifference\s+between\b|\bseparate\b.*\byear|"
+    r"\bcompare\b|\bminus\b|\bdifference\s+between\b|\bseparate\b.{0,40}\byear|"
     r"\bedition\s+before\b)",
     re.I,
+)
+_TRAILING_INSTR_RE = re.compile(
+    r"\?\s*(?:answer|give|use|quote|cite|label|report|list|state|explain|return|include|don['’]t)\b.*$",
+    re.I | re.S,
 )
 _STOPWORDS = frozenset(
     {
@@ -47,7 +51,14 @@ class HopLink:
 
 
 def is_multihop_query(query: str) -> bool:
-    return bool(_MULTIHOP_CUE_RE.search(query)) or query.count("?") >= 2
+    # Strip trailing formatting instructions after '?' (e.g. "? Answer in millions.") before multi-question check!
+    core = _TRAILING_INSTR_RE.sub("?", query).strip()
+    if core.count("?") >= 2:
+        return True
+    # Two real questions separated by '?' (where the second clause is NOT a formatting command)
+    if re.search(r"\?\s+\S", core):
+        return True
+    return bool(_MULTIHOP_CUE_RE.search(core))
 
 
 def _key_terms(text: str) -> set[str]:
