@@ -49,7 +49,7 @@ class Settings:
     open_byte_cap: int = 262_144
     max_find_results: int = 10
     default_find_results: int = field(default_factory=lambda: min(10, max(1, _env_int("DEFAULT_FIND_RESULTS", 4))))
-    max_outline_slices: int = field(default_factory=lambda: min(200, max(1, _env_int("MAX_OUTLINE_SLICES", 8))))
+    max_outline_slices: int = field(default_factory=lambda: min(200, max(1, _env_int("MAX_OUTLINE_SLICES", 6))))
     max_why_chars: int = field(default_factory=lambda: min(300, max(20, _env_int("MAX_WHY_CHARS", 99))))
     max_warning_detail_chars: int = 300
     max_slice_id_chars: int = 200
@@ -71,6 +71,7 @@ class Settings:
 
     # Search providers (when source.search_url is omitted)
     search_provider: str = field(default_factory=lambda: os.getenv("SEARCH_PROVIDER", "auto").strip().lower())
+    search_fusion: bool = field(default_factory=lambda: _env_bool("SEARCH_FUSION", True))
     you_api_key: str = field(default_factory=lambda: os.getenv("YOU_API_KEY", "").strip())
     brave_api_key: str = field(default_factory=lambda: os.getenv("BRAVE_API_KEY", "").strip())
     tavily_api_key: str = field(default_factory=lambda: os.getenv("TAVILY_API_KEY", "").strip())

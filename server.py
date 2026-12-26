@@ -101,7 +101,19 @@ async def _validation_err(_request: Request, exc: RequestValidationError):
 
 @app.exception_handler(Exception)
 async def _unhandled_err(_request: Request, exc: Exception):
+    # Record unhandled errors inside events.jsonl so flight recorder stays complete
     logger.exception("Unhandled error: %s", type(exc).__name__)
+    try:
+        await recorder.record_event(
+            endpoint="unhandled",
+            request_data={},
+            response_data={"error": {"code": "internal", "message": type(exc).__name__}},
+            account_key="anon",
+            elapsed_ms=0,
+            status_code=500,
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return make_error("internal", f"Internal engine error: {type(exc).__name__}", status_code=500)
 
 
@@ -225,8 +237,16 @@ async def _build_page_analysis(
                 ),
             )
 
-    # Check if governing rule exists on query date and build standalone ruling header slice
-    if qt.as_of and analysis.rule_events:
+    # Check if governing rule exists on query date (skip for accounting balance sheets/census/sports tables!)
+    is_static_fact_query = bool(
+        re.search(
+            r"\b(?:balance\s+sheets?|form\s+10-k|annual\s+report|census|olympics|world\s+cup|"
+            r"medal\s+table|goodwill|deferred\s+tax|inventories|property,?\s+plant|total\s+(?:current\s+)?assets)\b",
+            query,
+            re.I,
+        )
+    )
+    if qt.as_of and analysis.rule_events and not is_static_fact_query:
         timeline, gov = resolve_timeline(analysis.rule_events, qt.as_of)
         if gov is not None:
             tl_lines = [f"Governing on {qt.as_of} ({gov.status_on_target}): {gov.text}"]
@@ -271,7 +291,11 @@ async def _build_page_analysis(
     return analysis, uniq_w, None, page
 
 
-async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[FindResponse, dict[str, Any]]:
+async def _run_find_pipeline(
+    req: FindRequest,
+    deadline_at: float,
+    partial_out: Optional[list[FindResult]] = None,
+) -> tuple[FindResponse, dict[str, Any]]:
     acct_key = cache.accounts.key_for(req.account)
     qt = parse_query_temporal(req.query)
     multi = is_multihop_query(req.query)
@@ -290,9 +314,34 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
                 hits.append(h)
 
     if req.source and req.source.search_url:
-        found, w = await fetcher.search_source_url(req.source.search_url, req.query, account=req.account, deadline_at=deadline_at)
-        warnings.extend(w)
-        _add_hits(found)
+        if req.role and req.role.strip():
+            # Role-intent discovery on seeded source.search_url too (fixes B9-1 wrong_order!)
+            base_task = fetcher.search_source_url(req.source.search_url, req.query, account=req.account, deadline_at=deadline_at)
+            role_task = fetcher.search_source_url(
+                req.source.search_url, f"{req.query} {req.role.strip()}", account=req.account, deadline_at=deadline_at
+            )
+            res_base, res_role = await asyncio.gather(base_task, role_task, return_exceptions=True)
+            base_hits = res_base[0] if isinstance(res_base, tuple) else []
+            role_hits = res_role[0] if isinstance(res_role, tuple) else []
+            if isinstance(res_base, tuple):
+                warnings.extend(res_base[1])
+            if isinstance(res_role, tuple):
+                warnings.extend(res_role[1])
+            merged_s: list[SearchHit] = []
+            seen_s: set[str] = set()
+            for pair_idx in range(max(len(role_hits), len(base_hits))):
+                for pool in (role_hits, base_hits):
+                    if pair_idx < len(pool):
+                        cu = canonicalize_url(pool[pair_idx].url)
+                        if cu and cu not in seen_s:
+                            seen_s.add(cu)
+                            merged_s.append(pool[pair_idx])
+            hits = merged_s
+            seen_urls.update(seen_s)
+        else:
+            found, w = await fetcher.search_source_url(req.source.search_url, req.query, account=req.account, deadline_at=deadline_at)
+            warnings.extend(w)
+            _add_hits(found)
         # If multi-hop or sub-questions on seeded site, also query each sub-question concurrently
         if multi and len(sub_qs) > 1 and time.monotonic() < deadline_at - 4.0:
             tasks = [
@@ -334,15 +383,30 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
                 if isinstance(res, tuple):
                     _add_hits(res[0])
 
+    # Keep snapshot of raw search hits so a late timeout never returns []
+    if partial_out is not None and hits:
+        for h in hits[: settings.default_find_results]:
+            if h.url.startswith(("http://", "https://")):
+                partial_out.append(
+                    FindResult(
+                        url=h.url,
+                        title=clip_chars(h.title or h.url, 160),
+                        date=h.date,
+                        trust=0.5,
+                        why="partial search match",
+                    )
+                )
+
     # Fast snippet-first /find: rank search snippets immediately (zero PDF/Chromium stalls under 40x load!).
     # Only do a tiny optional HTML peek (max 250 KiB, 2.5s cap) when hits lack snippets.
-    fetch_targets = hits[:8]
+    fetch_targets = hits[:12]
     docs: list[dict[str, Any]] = []
     fetched_htmls: list[tuple[str, str]] = []
     used_partial = False
 
     def _hit_to_doc(hit: SearchHit, snippet_override: str = "") -> dict[str, Any]:
         snip = snippet_override or hit.snippet or ""
+        host = (urlsplit(hit.url).hostname or "").lower()
         return {
             "url": hit.url,
             "raw_url": hit.url,
@@ -352,6 +416,7 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
             "provenance": "official" if re.search(r"\.(?:gov|edu|org)(?:/|$)", hit.url, re.I) else "general",
             "spoofed_ugc": False,
             "locked": False,
+            "blocked_host": bool(cache.blocked_hosts.get(host)),
             "rule_events": [],
             "full_tokens": estimate_tokens(snip),
         }
@@ -485,12 +550,13 @@ async def find_endpoint(req: FindRequest):
     if not req.query:
         return FindResponse(results=[]).model_dump()
 
-    # Hard deadline guard: never exceed 20s contract limit
+    # Hard deadline guard: never exceed 20s contract limit or return empty when hits arrived
     deadline_at = time.monotonic() + min(settings.call_deadline_s, 15.0)
+    partial_hits: list[FindResult] = []
     try:
-        resp, meta = await asyncio.wait_for(_run_find_pipeline(req, deadline_at), timeout=16.0)
+        resp, meta = await asyncio.wait_for(_run_find_pipeline(req, deadline_at, partial_hits), timeout=16.0)
     except asyncio.TimeoutError:
-        resp, meta = FindResponse(results=[]), {"partial": True, "timeout": True}
+        resp, meta = FindResponse(results=partial_hits[: settings.default_find_results]), {"partial": True, "timeout": True}
     payload = enforce_byte_cap_find(resp, settings.find_byte_cap)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     await recorder.record_event(
@@ -511,14 +577,18 @@ async def inspect_endpoint(req: InspectRequest):
     err = _check_contract(req.contract)
     if err:
         return err
-    deadline_at = time.monotonic() + settings.call_deadline_s
+    deadline_at = time.monotonic() + min(settings.call_deadline_s, 15.5)
     acct_key = cache.accounts.key_for(req.account)
     role = cache.recall_role(req.url, acct_key)
     cache.remember_query(req.url, acct_key, req.query)
 
-    analysis, warnings, err_resp, page = await _build_page_analysis(
-        req.url, req.query, account=req.account, role=role, deadline_at=deadline_at
-    )
+    try:
+        analysis, warnings, err_resp, page = await asyncio.wait_for(
+            _build_page_analysis(req.url, req.query, account=req.account, role=role, deadline_at=deadline_at),
+            timeout=16.5,
+        )
+    except asyncio.TimeoutError:
+        return make_error("internal", "Timed out inspecting URL within 20s budget.", 504)
     if err_resp is not None or analysis is None:
         return err_resp
 

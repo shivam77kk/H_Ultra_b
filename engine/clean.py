@@ -10,7 +10,10 @@ _BOILERPLATE_TAGS = ("nav", "footer", "aside", "script", "style", "noscript", "t
 _BOILERPLATE_CLASS_RE = re.compile(
     r"\b(?:navbar|nav-bar|site-header|site-footer|sidebar|side-bar|breadcrumb|cookie[-_]?banner|"
     r"consent[-_]?banner|share[-_]?buttons|social[-_]?share|ad[-_]?slot|advertisement|"
-    r"newsletter[-_]?signup|popup|modal[-_]?overlay|skip[-_]?link|menu[-_]?toggle|toc[-_]?sidebar)\b",
+    r"newsletter[-_]?signup|popup|modal[-_]?overlay|skip[-_]?link|menu[-_]?toggle|toc[-_]?sidebar|"
+    r"interlanguage-link|vector-dropdown|vector-menu|vector-page-toolbar|mw-jump-link|"
+    r"mw-editsection|noprint|navbox|catlinks|printfooter|mw-indicators|hatnote|lang-list|"
+    r"language-selector|p-lang)\b",
     re.I,
 )
 

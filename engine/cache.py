@@ -111,6 +111,7 @@ class EngineCache:
         self.fetches = LRUTTLCache(max_entries=max_entries, default_ttl_s=ttl_s)
         self.pages = LRUTTLCache(max_entries=max_entries, default_ttl_s=ttl_s)
         self.searches = LRUTTLCache(max_entries=max_entries // 2, default_ttl_s=min(ttl_s, 180.0))
+        self.blocked_hosts = LRUTTLCache(max_entries=256, default_ttl_s=600.0)
         self.role_by_url = LRUTTLCache(max_entries=max_entries * 2, default_ttl_s=ttl_s * 4)
         self.query_by_url = LRUTTLCache(max_entries=max_entries * 2, default_ttl_s=ttl_s * 4)
         self.slice_index = LRUTTLCache(max_entries=max_entries * 4, default_ttl_s=ttl_s * 2)
@@ -164,6 +165,7 @@ class EngineCache:
         self.fetches.clear()
         self.pages.clear()
         self.searches.clear()
+        self.blocked_hosts.clear()
         self.role_by_url.clear()
         self.query_by_url.clear()
         self.slice_index.clear()
@@ -215,24 +217,35 @@ class WatchStore:
         """Return a concise change summary if this (url, account) was seen before and changed."""
         self._load()
         key = f"{account_key}|{canonicalize_url(url)}"
-        norm = " ".join(re.sub(r"<[^>]+>", " ", body_text[:100_000]).split())
+        # Strip script/style/noscript/template before visible-text hashing to avoid JS churn false positives
+        cleaned = re.sub(
+            r"<(?:script|style|noscript|template)[^>]*>.*?</(?:script|style|noscript|template)>",
+            " ",
+            body_text[:150_000],
+            flags=re.S | re.I,
+        )
+        norm = " ".join(re.sub(r"<[^>]+>", " ", cleaned).split())
         digest = hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:16]
-        lines = [ln.strip() for ln in re.split(r"(?<=[.!?])\s+|\n+", norm) if len(ln.strip()) >= 8][:60]
+        lines = [ln.strip() for ln in re.split(r"(?<=[.!?])\s+|\n+", norm) if len(ln.strip()) >= 12][:60]
 
         prev = self._state.get(key)
         diff_msg: Optional[str] = None
         if prev and prev.get("sha256") != digest:
-            old_set = set(prev.get("sample_lines") or [])
+            old_lines = list(prev.get("sample_lines") or [])
+            old_set = set(old_lines)
             new_set = set(lines)
             added = [ln for ln in lines if ln not in old_set]
-            removed = [ln for ln in (prev.get("sample_lines") or []) if ln not in new_set]
-            parts: list[str] = []
-            if removed:
-                parts.append(f"removed '{removed[0][:70]}'")
-            if added:
-                parts.append(f"added '{added[0][:70]}'")
-            diff_msg = "Page changed since previous check" + (f": {'; '.join(parts)}" if parts else " (content hash updated).")
-            diff_msg = diff_msg[:290]
+            removed = [ln for ln in old_lines if ln not in new_set]
+            rem_snip = removed[0][:70] if removed else ""
+            add_snip = added[0][:70] if added else ""
+            # Ignore identical truncated prefix churn (timestamps/trailing ids)
+            if (rem_snip or add_snip) and rem_snip != add_snip:
+                parts: list[str] = []
+                if rem_snip:
+                    parts.append(f"removed '{rem_snip}'")
+                if add_snip:
+                    parts.append(f"added '{add_snip}'")
+                diff_msg = f"Page changed since previous check: {'; '.join(parts)}"[:290]
 
         self._state[key] = {
             "etag": etag,
