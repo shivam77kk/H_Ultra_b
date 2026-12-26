@@ -18,6 +18,7 @@ from bs4 import BeautifulSoup
 from engine.browser import warm_browser
 from engine.cache import EngineCache, WatchStore, canonicalize_url
 from engine.config import settings
+from engine.constraints import rewrite_search_query
 from engine.models import Account, WarningItem, make_warning
 from engine.record import FlightRecorder
 
@@ -677,13 +678,15 @@ class Fetcher:
             await self.start()
         assert self._client is not None
 
+        # Rewrite verbose prompt instructions into crisp keywords for external search APIs
+        api_query = rewrite_search_query(query)
         order = [provider] if provider != "auto" else ["you", "brave", "tavily", "serper", "exa", "searxng", "ddg"]
         for p in order:
             try:
                 if p == "you" and settings.you_api_key:
                     r = await self._client.get(
                         "https://api.ydc-index.io/search",
-                        params={"query": query},
+                        params={"query": api_query},
                         headers={"X-API-Key": settings.you_api_key},
                         timeout=min(8.0, rem),
                     )
@@ -705,7 +708,7 @@ class Fetcher:
                 elif p == "brave" and settings.brave_api_key:
                     r = await self._client.get(
                         "https://api.search.brave.com/res/v1/web/search",
-                        params={"q": query, "count": min(20, max_results)},
+                        params={"q": api_query, "count": min(20, max_results)},
                         headers={"X-Subscription-Token": settings.brave_api_key, "Accept": "application/json"},
                         timeout=min(8.0, rem),
                     )
@@ -727,7 +730,7 @@ class Fetcher:
                 elif p == "tavily" and settings.tavily_api_key:
                     r = await self._client.post(
                         "https://api.tavily.com/search",
-                        json={"api_key": settings.tavily_api_key, "query": query, "max_results": max_results},
+                        json={"api_key": settings.tavily_api_key, "query": api_query, "max_results": max_results},
                         timeout=min(8.0, rem),
                     )
                     r.raise_for_status()
@@ -748,7 +751,7 @@ class Fetcher:
                 elif p == "serper" and settings.serper_api_key:
                     r = await self._client.post(
                         "https://google.serper.dev/search",
-                        json={"q": query, "num": max_results},
+                        json={"q": api_query, "num": max_results},
                         headers={"X-API-KEY": settings.serper_api_key},
                         timeout=min(8.0, rem),
                     )
@@ -770,7 +773,7 @@ class Fetcher:
                 elif p == "exa" and settings.exa_api_key:
                     r = await self._client.post(
                         "https://api.exa.ai/search",
-                        json={"query": query, "numResults": max_results},
+                        json={"query": api_query, "numResults": max_results},
                         headers={"x-api-key": settings.exa_api_key},
                         timeout=min(8.0, rem),
                     )
@@ -793,7 +796,7 @@ class Fetcher:
                     sx = settings.searxng_url.rstrip("/") + "/search"
                     r = await self._client.get(
                         sx,
-                        params={"q": query, "format": "json"},
+                        params={"q": api_query, "format": "json"},
                         timeout=min(8.0, rem),
                     )
                     r.raise_for_status()

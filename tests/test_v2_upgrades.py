@@ -133,3 +133,19 @@ def test_watch_store_reports_changed_page(tmp_path: Path):
     assert same is None
     changed = ws.check_and_update(url, "anon", etag="v2", body_text="<html><body><p>Current stable version is 6.2.</p></body></html>")
     assert changed is not None and "6.1" in changed and "6.2" in changed
+
+
+def test_query_rewrite_and_sup_reference_cleanup():
+    from engine.constraints import rewrite_search_query
+
+    q_claim = 'A brief cites Example v. Agency, 500 U.S. 1 (2000) for this claim: "Long verbose claim sentence asserted by party." Answer supported or contradicted, and quote the exact sentence from the majority opinion.'
+    rw = rewrite_search_query(q_claim)
+    assert "Example v. Agency" in rw
+    assert "Long verbose claim" not in rw
+    assert "supported or contradicted" not in rw.lower()
+
+    html = '<html><body><table><tr><th>Country</th><th>Medals</th></tr><tr><td>Alpha<sup class="reference">[1]</sup></td><td>42<sup>[a]</sup></td></tr></table></body></html>'
+    a = analyze_page(html, "http://example.org/table")
+    txt = "\n".join(s.content for s in a.slices if s.kind == "table")
+    assert "Alpha" in txt and "42" in txt
+    assert "[1]" not in txt and "[a]" not in txt

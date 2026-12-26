@@ -65,7 +65,7 @@ class Settings:
     http_user_agent: str = field(
         default_factory=lambda: os.getenv(
             "HTTP_USER_AGENT",
-            "AgentSearchEngine/1.0 (+http://127.0.0.1; research@local.invalid)",
+            "AgentSearchEngine/1.0 (https://github.com/shivam77kk/H_Ultra_b; research@h-ultra-b.local)",
         )
     )
 

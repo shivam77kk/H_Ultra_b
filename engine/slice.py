@@ -95,6 +95,12 @@ def _expand_table_grid(table: Tag) -> list[list[str]]:
             while (r_idx, c_idx) in occupied:
                 row_cells.append(occupied.pop((r_idx, c_idx)))
                 c_idx += 1
+            # Remove wiki/citation superscript brackets like [1], [a], [note 2] before cell text extraction
+            for sup in cell.find_all("sup"):
+                s_cls = " ".join(sup.get("class") or []).lower() if isinstance(sup.get("class"), list) else str(sup.get("class") or "").lower()
+                s_txt = sup.get_text(strip=True)
+                if "reference" in s_cls or re.fullmatch(r"\[[^\]]{1,8}\]", s_txt):
+                    sup.decompose()
             text = _clean_cell_text(cell.get_text(" ", strip=True))
             try:
                 rowspan = max(1, min(50, int(cell.get("rowspan") or 1)))

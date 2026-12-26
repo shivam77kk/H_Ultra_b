@@ -156,3 +156,35 @@ def constraint_score_adjustment(
             delta -= 0.32
 
     return max(-0.85, min(0.65, delta))
+
+
+_INSTRUCTION_TAIL_RE = re.compile(
+    r"(?:\banswer\s+(?:in\s+\w+|supported\s+or\s+contradicted|yes\s+or\s+no)[^.?!]*|"
+    r"\buse\s+the\s+[^.?!]+|"
+    r"\bgive\s+(?:both\s+|the\s+|each\s+|that\s+)[^.?!]+|"
+    r"\bquote\s+the\s+exact\s+sentence[^.?!]*|"
+    r"\blabel\s+each\s+[^.?!]+|"
+    r"\bcite\s+both\s+[^.?!]+|"
+    r"\bdon['’]t\s+substitute[^.?!]*|"
+    r"\bnot\s+(?:only\s+)?(?:a|an|the)\s+[^.?!,;]{2,45})",
+    re.I,
+)
+
+
+def rewrite_search_query(query: str) -> str:
+    """Strip verbose prompt instructions into crisp keywords for external search APIs (keeps original for ranking/verify)."""
+    q = query.strip()
+    # Keep quoted claim out of long search query so search engines find the cited document itself
+    if re.search(r"\b(?:back(?:s|ed)?\s+the\s+claim|support(?:s)?\s+or\s+contradict|cites?\s+)", q, re.I):
+        q = re.sub(r'["“][^"”]{20,}["”]', " ", q)
+        q = re.sub(r"\b(?:a\s+(?:brief|filing)\s+cites?|for\s+this\s+claim\s*:?)\b", " ", q, flags=re.I)
+    q = _INSTRUCTION_TAIL_RE.sub(" ", q)
+    # Strip trailing boilerplate questions/commands
+    q = re.sub(r"\b(?:per|from|in|on|using)\s+the\b", " ", q, flags=re.I)
+    q = re.sub(r"[?!]+", " ", q)
+    q = re.sub(r"\s+", " ", q).strip(" ,;:-.")
+    # Bound length to ~14 high-signal words (optimal for Tavily/Serper/Brave/You.com)
+    words = q.split()
+    if len(words) > 16:
+        words = words[:16]
+    return " ".join(words) or query.strip()
