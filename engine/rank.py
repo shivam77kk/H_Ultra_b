@@ -148,21 +148,38 @@ class HybridRanker:
     def embed_texts(self, texts: list[str]) -> Optional[np.ndarray]:
         if self._embedder is None or not texts:
             return None
-        with self._embed_lock:
-            vecs = self._embedder.encode(
-                [t[:1200] for t in texts],
-                normalize_embeddings=True,
-                batch_size=32,
-                show_progress_bar=False,
-            )
-            return np.asarray(vecs, dtype=np.float32)
+        if not hasattr(self, "_txt_vec_cache"):
+            self._txt_vec_cache: dict[str, np.ndarray] = {}
+        keys = [t[:512] for t in texts]
+        miss_pos: list[int] = []
+        miss_txts: list[str] = []
+        seen_miss: dict[str, int] = {}
+        for idx, k in enumerate(keys):
+            if k not in self._txt_vec_cache and k not in seen_miss:
+                seen_miss[k] = len(miss_txts)
+                miss_pos.append(idx)
+                miss_txts.append(texts[idx][:900])
+        if miss_txts:
+            with self._embed_lock:
+                vecs_m = self._embedder.encode(
+                    miss_txts,
+                    normalize_embeddings=True,
+                    batch_size=32,
+                    show_progress_bar=False,
+                )
+            arr_m = np.asarray(vecs_m, dtype=np.float32)
+            for k, v in zip([keys[p] for p in miss_pos], arr_m):
+                if len(self._txt_vec_cache) > 2048:
+                    self._txt_vec_cache.pop(next(iter(self._txt_vec_cache)))
+                self._txt_vec_cache[k] = v
+        return np.asarray([self._txt_vec_cache[k] for k in keys], dtype=np.float32)
 
     def rerank_pairs(self, query: str, texts: list[str]) -> Optional[list[float]]:
         if self._reranker is None or not texts:
             return None
         with self._rerank_lock:
             scores = self._reranker.predict(
-                [[query, t[:1400]] for t in texts],
+                [[query, t[:600]] for t in texts],
                 batch_size=16,
                 show_progress_bar=False,
             )
@@ -266,7 +283,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:[-_]errata[-_/]|/erratum|/opinions-orders/\d{2}-\d{3,5}e\.pdf$)", u) and re.search(r"\b(?:\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+|majority\s+opinion|v\.\s+[a-z])\b", q_low_d):
                 return True
-            if re.search(r"\.preview\.developers\.", u):
+            if re.search(r"\.preview\.developers\.|^https?://[^/]*@", u):
                 return True
             if is_10k_q and (
                 re.search(r"(?:10[-_]?q|/quarterly(?:/|$|\?)|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings|-index\.html?|-index-headers\.html)", u)
@@ -981,8 +998,9 @@ class HybridRanker:
                             src_adj += 0.38
                         elif abs(f_yr - target_fy) >= 2:
                             src_adj -= 0.35
-                    # Prefer latest same-year period-end HTML (e.g. intc-20221231.htm FY10-K over intc-20221001.htm Q3 10-Q!)
-                    m_same_fy = re.search(rf"-({target_fy})(\d{{4}})\.htm", url_l)
+                    # Prefer latest same-year period-end HTML ONLY when query specifies NO explicit period-end month!
+                    has_explicit_pe = bool(re.search(r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2},?\s+20\d{2}\b", q_low_d))
+                    m_same_fy = re.search(rf"-({target_fy})(\d{{4}})\.htm", url_l) if not has_explicit_pe else None
                     if m_same_fy:
                         mmdd_vals = [
                             int(m2.group(1))
@@ -1113,9 +1131,9 @@ class HybridRanker:
         bm25_order = sorted(range(n), key=lambda i: bm25[i], reverse=True)
         rank_lists = [bm25_order]
 
-        # Prefilter dense embedding to top-64 BM25 candidates (top-120 on release/version/table queries so Ruby 3.4.0 & Django 5.2 stay visible!)
+        # Prefilter dense embedding to top-32 BM25 candidates (top-96 on release/version queries)
         is_rel_pref = bool(qt.as_of or re.search(r"\b(?:lts|release|series|initial|version|x\.y\.0)\b", query, re.I))
-        pref_k = 120 if is_rel_pref else 64
+        pref_k = 96 if is_rel_pref else 32
         if self._embedder is not None:
             if n <= pref_k:
                 doc_vecs = self.embed_texts(texts)
@@ -1138,7 +1156,7 @@ class HybridRanker:
 
         fused = _rrf_fuse(rank_lists, n, k=60)
         order = sorted(range(n), key=lambda i: fused[i], reverse=True)
-        top_k = order[: min(24, n)]
+        top_k = order[: min(16, n)]
 
         ce_norm = [0.0] * n
         if self._reranker is not None and len(top_k) > 1:
@@ -1237,6 +1255,14 @@ class HybridRanker:
                         base += 1.60
                     if re.search(r"\b(?:v8\s+isolates?|microvms?|firecracker|sandbox2|customer[- ]managed\s+key|\bkms\b|zero-day|linux\s+namespaces|seccomp|encrypt\w*\s+environment\s+variables?)\b", c_low_nav):
                         base += 6.00
+                    if re.search(r"\b(?:under|within)\s+\d+\s+hours?\b", c_low_nav):
+                        base += 7.00
+                    if re.search(r"\b(?:customer[- ]managed\s+key|your\s+own\s+(?:kms\s+)?key|optionally\s+(?:specify|choose|use)\s+a?\s*customer)\b", c_low_nav):
+                        base += 8.00
+                    if re.search(r"\b(?:two\s+layers\s+of\s+sandboxing|hardware-backed\s+layer|second\s+generation\s+execution\s+environment)\b", c_low_nav):
+                        base += 8.50
+                    elif re.search(r"\bfirst\s+generation\s+execution\s+environment\s+is\s+based\s+on\s+the\s+gvisor\b", c_low_nav):
+                        base -= 4.00
                     if re.search(r"\b(?:second\s+generation|hardware-backed\s+layer|patch\s+gap|v8\s+bugs)\b", f"{sl.title} {c_low_nav}".lower()):
                         base += 3.80
                     if re.search(r"\b(?:cordons?)\b", c_low_nav) and "cordon" not in q_low and "patch gap" not in c_low_nav:

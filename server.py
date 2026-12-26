@@ -1322,7 +1322,7 @@ async def _run_find_pipeline(
                                     chk_ok = (not chk_f.error and chk_f.status_code == 200)
                                 except Exception:  # noqa: BLE001
                                     chk_ok = False
-                                if chk_ok or (want_gender and gen_l == want_gender):
+                                if chk_ok:
                                     cu_i = canonicalize_url(facts_u)
                                     if cu_i not in seen_urls:
                                         seen_urls.add(cu_i)
@@ -1423,14 +1423,40 @@ async def _run_find_pipeline(
                 if verified_pdf_hits:
                     break
         if verified_pdf_hits:
+            # NEVER keep unrelated wrong-case opinions (e.g. 05-1577o.pdf / 08-01298-0.pdf) alongside a verified official PDF!
             v_urls = {canonicalize_url(dv["url"]) for dv in verified_pdf_hits}
             alt_legal = [
                 d_alt for d_alt in docs
                 if canonicalize_url(str(d_alt.get("url", ""))) not in v_urls
+                and pa_l in f"{d_alt.get('url','')} {d_alt.get('title','')}".lower()
                 and not re.search(r"e\.pdf$", str(d_alt.get("url", "")).lower())
                 and re.search(r"(?:uscourts\.gov|govinfo\.gov|courtlistener\.com|caselaw\.findlaw\.com|law\.justia\.com|app\.midpage\.ai)", str(d_alt.get("url", "")).lower())
-            ][:2]
+            ][:1]
             docs[:] = verified_pdf_hits + alt_legal
+
+    # Official first-party docs fallback for role queries when fusion returned only third-party blogs/FAQs
+    if (
+        not req.source
+        and req.role
+        and req.role.strip()
+        and time.monotonic() < deadline_at - 2.0
+        and re.search(r"\b(?:finance|billing|pricing|cost|engineer|engineering|security|infosec)\b", req.role, re.I)
+        and not any(
+            re.search(r"^https?://(?:docs\.|developers\.|aws\.amazon\.com/|cloud\.google\.com/(?:run|docs)|azure\.microsoft\.com/)", str(d_o.get("url", "")).lower())
+            for d_o in docs
+        )
+    ):
+        _r_kw = "pricing" if re.search(r"\b(?:finance|billing|pricing|cost)\b", req.role, re.I) else ("limits" if re.search(r"\bengineer", req.role, re.I) else "security model")
+        off_hits, _, _ = await fetcher.search_open_web(
+            f"{req.query} {_r_kw} official documentation",
+            max_results=5,
+            deadline_at=min(deadline_at - 1.2, time.monotonic() + 2.8),
+        )
+        for oh in off_hits:
+            cu_oh = canonicalize_url(oh.url)
+            if cu_oh not in seen_urls:
+                seen_urls.add(cu_oh)
+                docs.insert(0, _hit_to_doc(oh))
 
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None
