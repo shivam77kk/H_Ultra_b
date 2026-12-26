@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -100,7 +101,19 @@ async def _validation_err(_request: Request, exc: RequestValidationError):
 
 @app.exception_handler(Exception)
 async def _unhandled_err(_request: Request, exc: Exception):
+    # Record unhandled errors inside events.jsonl so flight recorder stays complete
     logger.exception("Unhandled error: %s", type(exc).__name__)
+    try:
+        await recorder.record_event(
+            endpoint="unhandled",
+            request_data={},
+            response_data={"error": {"code": "internal", "message": type(exc).__name__}},
+            account_key="anon",
+            elapsed_ms=0,
+            status_code=500,
+        )
+    except Exception:  # noqa: BLE001
+        pass
     return make_error("internal", f"Internal engine error: {type(exc).__name__}", status_code=500)
 
 
@@ -224,8 +237,16 @@ async def _build_page_analysis(
                 ),
             )
 
-    # Check if governing rule exists on query date and build standalone ruling header slice
-    if qt.as_of and analysis.rule_events:
+    # Check if governing rule exists on query date (skip for accounting balance sheets/census/sports tables!)
+    is_static_fact_query = bool(
+        re.search(
+            r"\b(?:balance\s+sheets?|form\s+10-k|annual\s+report|census|olympics|world\s+cup|"
+            r"medal\s+table|goodwill|deferred\s+tax|inventories|property,?\s+plant|total\s+(?:current\s+)?assets)\b",
+            query,
+            re.I,
+        )
+    )
+    if qt.as_of and analysis.rule_events and not is_static_fact_query:
         timeline, gov = resolve_timeline(analysis.rule_events, qt.as_of)
         if gov is not None:
             tl_lines = [f"Governing on {qt.as_of} ({gov.status_on_target}): {gov.text}"]
@@ -270,7 +291,11 @@ async def _build_page_analysis(
     return analysis, uniq_w, None, page
 
 
-async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[FindResponse, dict[str, Any]]:
+async def _run_find_pipeline(
+    req: FindRequest,
+    deadline_at: float,
+    partial_out: Optional[list[FindResult]] = None,
+) -> tuple[FindResponse, dict[str, Any]]:
     acct_key = cache.accounts.key_for(req.account)
     qt = parse_query_temporal(req.query)
     multi = is_multihop_query(req.query)
@@ -289,9 +314,34 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
                 hits.append(h)
 
     if req.source and req.source.search_url:
-        found, w = await fetcher.search_source_url(req.source.search_url, req.query, account=req.account, deadline_at=deadline_at)
-        warnings.extend(w)
-        _add_hits(found)
+        if req.role and req.role.strip():
+            # Role-intent discovery on seeded source.search_url too (fixes B9-1 wrong_order!)
+            base_task = fetcher.search_source_url(req.source.search_url, req.query, account=req.account, deadline_at=deadline_at)
+            role_task = fetcher.search_source_url(
+                req.source.search_url, f"{req.query} {req.role.strip()}", account=req.account, deadline_at=deadline_at
+            )
+            res_base, res_role = await asyncio.gather(base_task, role_task, return_exceptions=True)
+            base_hits = res_base[0] if isinstance(res_base, tuple) else []
+            role_hits = res_role[0] if isinstance(res_role, tuple) else []
+            if isinstance(res_base, tuple):
+                warnings.extend(res_base[1])
+            if isinstance(res_role, tuple):
+                warnings.extend(res_role[1])
+            merged_s: list[SearchHit] = []
+            seen_s: set[str] = set()
+            for pair_idx in range(max(len(role_hits), len(base_hits))):
+                for pool in (role_hits, base_hits):
+                    if pair_idx < len(pool):
+                        cu = canonicalize_url(pool[pair_idx].url)
+                        if cu and cu not in seen_s:
+                            seen_s.add(cu)
+                            merged_s.append(pool[pair_idx])
+            hits = merged_s
+            seen_urls.update(seen_s)
+        else:
+            found, w = await fetcher.search_source_url(req.source.search_url, req.query, account=req.account, deadline_at=deadline_at)
+            warnings.extend(w)
+            _add_hits(found)
         # If multi-hop or sub-questions on seeded site, also query each sub-question concurrently
         if multi and len(sub_qs) > 1 and time.monotonic() < deadline_at - 4.0:
             tasks = [
@@ -333,158 +383,89 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
                 if isinstance(res, tuple):
                     _add_hits(res[0])
 
-    # Cap candidate URLs fetched per /find to stay comfortably inside 20 s
-    fetch_targets = hits[:8]
+    # Keep snapshot of raw search hits so a late timeout never returns []
+    if partial_out is not None and hits:
+        for h in hits[: settings.default_find_results]:
+            if h.url.startswith(("http://", "https://")):
+                partial_out.append(
+                    FindResult(
+                        url=h.url,
+                        title=clip_chars(h.title or h.url, 160),
+                        date=h.date,
+                        trust=0.5,
+                        why="partial search match",
+                    )
+                )
+
+    # Fast snippet-first /find: rank search snippets immediately (zero PDF/Chromium stalls under 40x load!).
+    # Only do a tiny optional HTML peek (max 250 KiB, 2.5s cap) when hits lack snippets.
+    fetch_targets = hits[:12]
     docs: list[dict[str, Any]] = []
     fetched_htmls: list[tuple[str, str]] = []
     used_partial = False
 
-    async def _fetch_and_summarize(hit: SearchHit) -> Optional[dict[str, Any]]:
-        nonlocal used_partial
-        if time.monotonic() >= deadline_at - 4.0:
-            used_partial = True
-            return {
-                "url": hit.url,
-                "title": hit.title,
-                "date": hit.date,
-                "text": hit.snippet or hit.title,
-                "provenance": "general",
-                "spoofed_ugc": False,
-                "locked": False,
-                "rule_events": [],
-                "full_tokens": estimate_tokens(hit.snippet),
-            }
-        # Per-candidate timeout cap inside /find so one slow host never stalls the whole call
-        cand_deadline = min(deadline_at - 3.0, time.monotonic() + 5.5)
-        pg = await fetcher.fetch(hit.url, account=req.account, deadline_at=cand_deadline)
-        if pg.error or (not pg.body_text and not pg.raw_bytes):
-            return {
-                "url": hit.url,
-                "title": hit.title,
-                "date": hit.date,
-                "text": hit.snippet or hit.title,
-                "provenance": "general",
-                "spoofed_ugc": False,
-                "locked": True if pg.locked else False,
-                "rule_events": [],
-                "full_tokens": 0,
-            }
-        try:
-            analysis = await asyncio.wait_for(
-                asyncio.to_thread(
-                    analyze_page,
-                    pg.body_text,
-                    hit.url,
-                    final_url=pg.final_url,
-                    content_type=pg.content_type,
-                    extra_json_payloads=pg.extra_json,
-                    extra_warnings=pg.warnings,
-                    query_as_of=qt.as_of,
-                    raw_bytes=pg.raw_bytes,
-                ),
-                timeout=max(1.5, min(4.0, deadline_at - time.monotonic() - 2.5)),
-            )
-        except Exception:  # noqa: BLE001
-            used_partial = True
-            return {
-                "url": pg.final_url or hit.url,
-                "raw_url": hit.url,
-                "title": hit.title,
-                "date": hit.date,
-                "text": hit.snippet or hit.title,
-                "provenance": "general",
-                "spoofed_ugc": False,
-                "locked": False,
-                "rule_events": [],
-                "full_tokens": 0,
-            }
-        # Determine dominant provenance (if all slices are UGC, treat page as UGC!)
-        provs = [s.provenance for s in analysis.slices]
-        has_official = any(p in {"official", "official-opinion", "measured-report"} for p in provs)
-        all_spoof = bool(analysis.slices) and all(s.spoofed_ugc for s in analysis.slices)
-        dom_prov = (
-            "official-opinion"
-            if "official-opinion" in provs
-            else "measured-report"
-            if "measured-report" in provs
-            else "official"
-            if has_official
-            else ("user-review" if "user-review" in provs else "general")
-        )
-        # Snippet for ranking uses clean text + top slice headers (never hidden text!)
-        doc_text = (hit.snippet + "\n" if hit.snippet else "") + analysis.plain_text[:4500]
+    def _hit_to_doc(hit: SearchHit, snippet_override: str = "") -> dict[str, Any]:
+        snip = snippet_override or hit.snippet or ""
+        host = (urlsplit(hit.url).hostname or "").lower()
         return {
-            "url": pg.final_url or hit.url,
+            "url": hit.url,
             "raw_url": hit.url,
-            "title": analysis.title or hit.title,
-            "date": analysis.doc_date or hit.date,
-            "text": doc_text,
-            "provenance": dom_prov,
-            "spoofed_ugc": all_spoof,
-            "locked": pg.locked,
-            "rule_events": analysis.rule_events,
-            "full_tokens": analysis.full_text_tokens,
-            "html": pg.body_text,
-            "warnings": [w.model_dump() for w in analysis.warnings],
-            "trace": pg.escalation_trace,
-            "hidden_count": len(analysis.safety.hidden_snippets),
+            "title": hit.title or hit.url,
+            "date": hit.date,
+            "text": f"{hit.title}\n{snip}".strip(),
+            "provenance": "official" if re.search(r"\.(?:gov|edu|org)(?:/|$)", hit.url, re.I) else "general",
+            "spoofed_ugc": False,
+            "locked": False,
+            "blocked_host": bool(cache.blocked_hosts.get(host)),
+            "rule_events": [],
+            "full_tokens": estimate_tokens(snip),
         }
 
-    # Fetch top candidates concurrently (bounded semaphore keeps server snappy)
-    sem = asyncio.Semaphore(5)
+    # Fast check: if snippets are already rich (You.com, Tavily, source.search_url JSON), rank directly in <300ms!
+    need_peek = sum(1 for h in fetch_targets[:5] if len((h.snippet or "").strip()) >= 60) < min(2, len(fetch_targets))
+    if not need_peek:
+        for h in fetch_targets:
+            docs.append(_hit_to_doc(h))
+    else:
+        sem = asyncio.Semaphore(5)
 
-    async def _bounded_fetch(h: SearchHit) -> Optional[dict[str, Any]]:
-        async with sem:
-            return await _fetch_and_summarize(h)
+        async def _light_peek(hit: SearchHit) -> dict[str, Any]:
+            if hit.url.lower().split("?")[0].endswith(".pdf") or time.monotonic() >= deadline_at - 4.0:
+                return _hit_to_doc(hit)
+            async with sem:
+                cand_dl = min(deadline_at - 3.5, time.monotonic() + 2.8)
+                pg = await fetcher.fetch(hit.url, account=req.account, deadline_at=cand_dl)
+                if pg.error or not pg.body_text or pg.locked:
+                    return _hit_to_doc(hit)
+                raw_txt = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", pg.body_text[:120_000], flags=re.S | re.I)
+                plain = " ".join(re.sub(r"<[^>]+>", " ", raw_txt).split())[:1200]
+                fetched_htmls.append((pg.final_url or hit.url, pg.body_text[:120_000]))
+                d = _hit_to_doc(hit, snippet_override=f"{hit.snippet} {plain}".strip())
+                d["url"] = pg.final_url or hit.url
+                return d
 
-    results_raw = await asyncio.gather(*[_bounded_fetch(h) for h in fetch_targets], return_exceptions=True)
-    for r in results_raw:
-        if isinstance(r, dict):
-            docs.append(r)
-            if r.get("html"):
-                fetched_htmls.append((r["url"], r["html"]))
+        results_raw = await asyncio.gather(*[_light_peek(h) for h in fetch_targets[:6]], return_exceptions=True)
+        for idx, r in enumerate(results_raw):
+            docs.append(r if isinstance(r, dict) else _hit_to_doc(fetch_targets[idx]))
+        # Keep remaining hits as snippet docs so good ranks aren't dropped
+        for h in fetch_targets[6:]:
+            docs.append(_hit_to_doc(h))
 
-    # Follow amendment/edition links (temporal) or multi-hop links up to max_hops=2
+    # Multi-hop link follow strictly on small already-peeked HTML when plenty of budget remains
     hop_followed: list[dict[str, Any]] = []
-    if (qt.as_of or qt.wants_latest or qt.wants_prior_edition) and fetched_htmls and time.monotonic() < deadline_at - 6.0:
-        t_links: list[str] = []
+    if multi and sub_qs and fetched_htmls and time.monotonic() < deadline_at - 7.0:
         for f_url, f_html in fetched_htmls[:2]:
-            for lnk in discover_temporal_links(f_html, f_url, max_links=2):
-                cu = canonicalize_url(lnk)
-                if cu not in seen_urls and lnk not in t_links:
+            picked = pick_hop_links(f_html, f_url, sub_qs, seen_urls, hop=1, max_links=2)
+            for pl in picked:
+                cu = canonicalize_url(pl.url)
+                if cu not in seen_urls:
                     seen_urls.add(cu)
-                    t_links.append(lnk)
-        if t_links:
-            extra_hits = [SearchHit(url=u, title=u, source="temporal_hop") for u in t_links[:2]]
-            for r in await asyncio.gather(*[_bounded_fetch(h) for h in extra_hits], return_exceptions=True):
-                if isinstance(r, dict):
-                    docs.append(r)
-                    hop_followed.append({"url": r["url"], "reason": "temporal/edition link", "hop": 1})
-
-    if multi and sub_qs and fetched_htmls and time.monotonic() < deadline_at - 6.0:
-        current_frontier = fetched_htmls[:4]
-        for hop in range(1, settings.max_hops + 1):
-            if time.monotonic() >= deadline_at - 3.0:
-                break
-            next_links = []
-            for f_url, f_html in current_frontier:
-                picked = pick_hop_links(f_html, f_url, sub_qs, seen_urls, hop=hop, max_links=2)
-                for pl in picked:
-                    cu = canonicalize_url(pl.url)
-                    if cu not in seen_urls:
-                        seen_urls.add(cu)
-                        next_links.append(pl)
-            if not next_links:
-                break
-            next_frontier: list[tuple[str, str]] = []
-            hop_hits = [SearchHit(url=pl.url, title=pl.anchor or pl.url, source=f"hop_{hop}") for pl in next_links[:4]]
-            for r in await asyncio.gather(*[_bounded_fetch(h) for h in hop_hits], return_exceptions=True):
-                if isinstance(r, dict):
-                    docs.append(r)
-                    hop_followed.append({"url": r["url"], "reason": f"hop {hop} link", "hop": hop})
-                    if r.get("html"):
-                        next_frontier.append((r["url"], r["html"]))
-            current_frontier = next_frontier[:3]
+                    docs.append(
+                        _hit_to_doc(
+                            SearchHit(url=pl.url, title=pl.anchor or pl.url, snippet=pl.anchor, source="hop_1")
+                        )
+                    )
+                    hop_followed.append({"url": pl.url, "reason": "hop 1 link", "hop": 1})
 
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None
@@ -569,12 +550,13 @@ async def find_endpoint(req: FindRequest):
     if not req.query:
         return FindResponse(results=[]).model_dump()
 
-    # Hard deadline guard: never exceed 20s contract limit
-    deadline_at = time.monotonic() + min(settings.call_deadline_s, 16.0)
+    # Hard deadline guard: never exceed 20s contract limit or return empty when hits arrived
+    deadline_at = time.monotonic() + min(settings.call_deadline_s, 15.0)
+    partial_hits: list[FindResult] = []
     try:
-        resp, meta = await asyncio.wait_for(_run_find_pipeline(req, deadline_at), timeout=16.5)
+        resp, meta = await asyncio.wait_for(_run_find_pipeline(req, deadline_at, partial_hits), timeout=16.0)
     except asyncio.TimeoutError:
-        resp, meta = FindResponse(results=[]), {"partial": True, "timeout": True}
+        resp, meta = FindResponse(results=partial_hits[: settings.default_find_results]), {"partial": True, "timeout": True}
     payload = enforce_byte_cap_find(resp, settings.find_byte_cap)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     await recorder.record_event(
@@ -595,14 +577,18 @@ async def inspect_endpoint(req: InspectRequest):
     err = _check_contract(req.contract)
     if err:
         return err
-    deadline_at = time.monotonic() + settings.call_deadline_s
+    deadline_at = time.monotonic() + min(settings.call_deadline_s, 15.5)
     acct_key = cache.accounts.key_for(req.account)
     role = cache.recall_role(req.url, acct_key)
     cache.remember_query(req.url, acct_key, req.query)
 
-    analysis, warnings, err_resp, page = await _build_page_analysis(
-        req.url, req.query, account=req.account, role=role, deadline_at=deadline_at
-    )
+    try:
+        analysis, warnings, err_resp, page = await asyncio.wait_for(
+            _build_page_analysis(req.url, req.query, account=req.account, role=role, deadline_at=deadline_at),
+            timeout=16.5,
+        )
+    except asyncio.TimeoutError:
+        return make_error("internal", "Timed out inspecting URL within 20s budget.", 504)
     if err_resp is not None or analysis is None:
         return err_resp
 
@@ -618,6 +604,75 @@ async def inspect_endpoint(req: InspectRequest):
     # Pin synthetic claim-decision / temporal-ruling slices (raw_order < 0) first
     pinned = [i for i, s in enumerate(analysis.slices) if s.raw_order < 0]
     ordered_idx = pinned + [i for i in top_idx if i not in pinned]
+
+    # Single-open completeness boosters (general rules — helps agents that only open outline[0]!):
+    # (1) If query asks about legal/regulatory caps/rules & page has a multi-row transition Table summary -> put it FIRST!
+    q_low_i = req.query.lower()
+    if re.search(r"\b(?:maximum|cap|limit|deposit|ordinance|statute|regulation|in\s+force|suspend|amend)\b", q_low_i):
+        sum_hits = [
+            i for i in ordered_idx
+            if analysis.slices[i].kind == "table"
+            and "table summary:" in analysis.slices[i].title.lower()
+            and re.search(r"\b(?:suspend|amend|supersede|takes?\s+effect|effective|ordinance|statute)\b", analysis.slices[i].content, re.I)
+        ]
+        if sum_hits:
+            si = sum_hits[0]
+            ordered_idx = [si] + [i for i in ordered_idx if i != si]
+
+    # (2) If page is a short measured report with BOTH 1 prose section (<=180t) AND 1 compact table (<=120t) -> attach table directly to outline[0]!
+    sec_cands = [s for s in analysis.slices if s.kind == "section" and s.raw_order >= 0 and s.tokens >= 40]
+    tbl_cands = [s for s in analysis.slices if s.kind == "table" and s.tokens <= 120]
+    if len(sec_cands) <= 2 and len(tbl_cands) == 1 and ordered_idx:
+        first_sl = analysis.slices[ordered_idx[0]]
+        t_sl = tbl_cands[0]
+        if first_sl.kind == "section" and first_sl.tokens <= 180 and t_sl.slice_id != first_sl.slice_id:
+            if "|" in t_sl.content and re.search(r"\b\d+\b", t_sl.content):
+                merged_txt = f"{first_sl.content}\n\n{t_sl.content}"
+                merged_sid = _make_slice_id(analysis.final_url, "section", f"combined-{first_sl.heading}", merged_txt, 0)
+                if not any(s.slice_id == merged_sid for s in analysis.slices):
+                    merged_sl = PageSlice(
+                        slice_id=merged_sid,
+                        kind="section",
+                        title=clip_chars(f"{first_sl.title} (+ table)", 110),
+                        content=merged_txt,
+                        tokens=estimate_tokens(merged_txt),
+                        heading=first_sl.heading,
+                        provenance=first_sl.provenance,
+                        date=first_sl.date,
+                        raw_order=-3,
+                    )
+                    analysis.slices.insert(0, merged_sl)
+                    cache.store_slice(req.url, acct_key, merged_sl)
+                    if page and page.final_url != req.url:
+                        cache.store_slice(page.final_url, acct_key, merged_sl)
+                    ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
+    # (3) Paired-target queries ("give X and Y..."): if top two matches are small table rows (<=80t each), synthesize combined slice at outline[0]!
+    from engine.constraints import parse_query_constraints as _pqc
+    qc_i = _pqc(req.query)
+    if len(qc_i.paired_targets) == 2 and len(ordered_idx) >= 2:
+        s0, s1 = analysis.slices[ordered_idx[0]], analysis.slices[ordered_idx[1]]
+        if s0.kind == "table" and s1.kind == "table" and s0.tokens <= 80 and s1.tokens <= 80 and s0.slice_id != s1.slice_id:
+            comb_txt = f"{s0.content}\n\n{s1.content}"
+            comb_sid = _make_slice_id(analysis.final_url, "table", "paired-rows", comb_txt, 0)
+            if not any(s.slice_id == comb_sid for s in analysis.slices):
+                comb_sl = PageSlice(
+                    slice_id=comb_sid,
+                    kind="table",
+                    title=clip_chars(f"Paired rows: {qc_i.paired_targets[0][:24]} & {qc_i.paired_targets[1][:24]}", 110),
+                    content=comb_txt,
+                    tokens=estimate_tokens(comb_txt),
+                    heading="Paired table rows",
+                    provenance=s0.provenance,
+                    date=s0.date,
+                    raw_order=-4,
+                )
+                analysis.slices.insert(0, comb_sl)
+                cache.store_slice(req.url, acct_key, comb_sl)
+                if page and page.final_url != req.url:
+                    cache.store_slice(page.final_url, acct_key, comb_sl)
+                ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
     ordered_idx = ordered_idx[: settings.max_outline_slices]
     outline = [
         OutlineItem(

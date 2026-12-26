@@ -129,6 +129,14 @@ def detect_locked_or_empty(status_code: int, html: str) -> tuple[bool, str]:
     has_root_shell = bool(re.search(r'<div[^>]+id=["\'](?:root|app|__next|__nuxt)["\']', low))
     script_count = len(re.findall(r"<script\b", low))
 
+    if re.search(r"\b(?:access\s+denied)\b", vis_text[:400], re.I) and vis_len < 600:
+        return True, "access denied page"
+    if "performing security verification" in vis_text[:500].lower() or "just a moment..." in vis_text[:200].lower():
+        return True, "anti-bot verification page"
+    if "not available in your region" in vis_text[:500].lower() and vis_len < 500:
+        return True, "geo-restricted page"
+    if "security check" in vis_text[:300].lower() and vis_len < 500:
+        return True, "anti-bot verification page"
     if has_pw_form and vis_len < 1200:
         return True, "login form detected"
     if _LOGIN_TEXT_RE.search(vis_text[:50_000]) and vis_len < 2200:
@@ -146,7 +154,7 @@ def detect_locked_or_empty(status_code: int, html: str) -> tuple[bool, str]:
         if stated >= 3:
             rendered_nodes = len(
                 re.findall(
-                    r'class=["\'][^"\']*\b(?:reply|comment|post-body|thread-item|answer|message-body)\b',
+                    r'class=["\'][^"\']*\b(?:reply|comment|post|post-body|thread-item|answer|message|message-body|entry)\b',
                     low,
                 )
             )
@@ -460,6 +468,52 @@ class Fetcher:
                     self.cache.fetches.set(cache_key, pg_pdf)
                 return pg_pdf
 
+            # Follow HTML meta-refresh or tiny JS location redirects (up to 2 hops, SSRF-checked)
+            redirects_followed = 0
+            while status == 200 and body and redirects_followed < 2 and time.monotonic() < eff_deadline - 2.0 and not force_browser:
+                redir_target: Optional[str] = None
+                m_meta = re.search(
+                    r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\']?\s*\d*\s*;\s*url=([^"\'\s>]+)',
+                    body[:12_000],
+                    re.I,
+                )
+                if m_meta:
+                    redir_target = m_meta.group(1).strip()
+                elif len(body) < 1500:
+                    m_js = re.search(
+                        r'(?:window\.)?location(?:\.href)?\s*(?:=|\.replace\()\s*["\']([^"\']+)["\']',
+                        body,
+                        re.I,
+                    )
+                    if m_js:
+                        redir_target = m_js.group(1).strip()
+                if not redir_target:
+                    break
+                next_u = urljoin(final_url, redir_target)
+                ok_r, _ = validate_url(next_u)
+                if not ok_r or canonicalize_url(next_u) == canonicalize_url(final_url):
+                    break
+                try:
+                    rem_r = max(1.5, min(6.0, eff_deadline - time.monotonic()))
+                    status, final_url, ctype, body, hdrs, raw_bytes = await self._http_get(
+                        next_u, account=account, timeout_s=rem_r
+                    )
+                    redirects_followed += 1
+                    trace.append(f"meta-refresh({redirects_followed})")
+                    if raw_bytes:
+                        trace.append("pdf")
+                        pg_pdf = FetchedPage(
+                            url=url, final_url=final_url, status_code=status,
+                            content_type=ctype or "application/pdf", body_text="",
+                            fetch_via="http-pdf", elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                            escalation_trace=trace, headers=hdrs, raw_bytes=raw_bytes,
+                        )
+                        if status and status < 500:
+                            self.cache.fetches.set(cache_key, pg_pdf)
+                        return pg_pdf
+                except Exception:  # noqa: BLE001
+                    break
+
             locked, locked_reason = (True, "force_browser") if force_browser else detect_locked_or_empty(status, body)
 
             # Step 2: Embedded JSON extraction when locked/shell/missing replies
@@ -491,7 +545,9 @@ class Fetcher:
                                 break
 
             # Step 4: Warm headless Chromium render (+ XHR JSON sniff + optional login_url auth)
-            need_browser = (locked or force_browser) and settings.browser_enabled and time.monotonic() < eff_deadline - 2.5
+            # Skip slow browser wait on obvious static login wall when caller supplied NO credentials!
+            static_login_wall = ("login/paywall teaser wall" in locked_reason or "login form" in locked_reason) and not (account and account.has_credentials())
+            need_browser = (locked or force_browser) and not static_login_wall and settings.browser_enabled and time.monotonic() < eff_deadline - 2.5
             if need_browser:
                 rem_ms = int(max(2000, min(settings.browser_timeout_ms, (eff_deadline - time.monotonic() - 1.0) * 1000)))
                 try_login = bool(account and account.login_url.strip() and account.username.strip() and account.password)
@@ -517,6 +573,12 @@ class Fetcher:
             # Step 5: Honest locked warning (never say "no answer exists"!)
             if locked:
                 trace.append("still-locked")
+                if not (account and account.has_credentials()) and (
+                    status in {402, 403} or "performing security verification" in body[:5000].lower() or _CAPTCHA_RE.search(body[:5000])
+                ):
+                    b_host = (urlsplit(final_url or url).hostname or "").lower()
+                    if b_host:
+                        self.cache.blocked_hosts.set(b_host, True)
                 warnings.append(
                     make_warning(
                         "login_required",
@@ -680,6 +742,74 @@ class Fetcher:
 
         # Rewrite verbose prompt instructions into crisp keywords for external search APIs
         api_query = rewrite_search_query(query)
+        # Parallel fusion: query You.com + Tavily concurrently when both configured (dramatically boosts recall!)
+        if provider == "auto" and settings.search_fusion and settings.you_api_key and settings.tavily_api_key:
+            async def _call_you() -> list[SearchHit]:
+                r = await self._client.get(
+                    "https://api.ydc-index.io/search",
+                    params={"query": api_query},
+                    headers={"X-API-Key": settings.you_api_key},
+                    timeout=min(5.5, rem),
+                )
+                r.raise_for_status()
+                data = r.json()
+                return [
+                    SearchHit(
+                        url=h["url"],
+                        title=h.get("title") or h["url"],
+                        snippet=" ".join(h.get("snippets") or []) or h.get("description", ""),
+                        date=h.get("page_age", "")[:10] if h.get("page_age") else None,
+                        source="you",
+                    )
+                    for h in (data.get("hits") or [])[:max_results]
+                    if h.get("url")
+                ]
+
+            async def _call_tavily() -> list[SearchHit]:
+                r = await self._client.post(
+                    "https://api.tavily.com/search",
+                    json={"api_key": settings.tavily_api_key, "query": api_query, "max_results": max_results},
+                    timeout=min(5.5, rem),
+                )
+                r.raise_for_status()
+                data = r.json()
+                return [
+                    SearchHit(
+                        url=h["url"],
+                        title=h.get("title") or h["url"],
+                        snippet=h.get("content", ""),
+                        date=h.get("published_date", "")[:10] if h.get("published_date") else None,
+                        source="tavily",
+                    )
+                    for h in (data.get("results") or [])[:max_results]
+                    if h.get("url")
+                ]
+
+            you_res, tav_res = await asyncio.gather(_call_you(), _call_tavily(), return_exceptions=True)
+            you_hits = you_res if isinstance(you_res, list) else []
+            tav_hits = tav_res if isinstance(tav_res, list) else []
+            if isinstance(you_res, Exception):
+                warnings.append(make_warning("other", f"Search backend 'you' unavailable: {type(you_res).__name__}"))
+            if isinstance(tav_res, Exception):
+                warnings.append(make_warning("other", f"Search backend 'tavily' unavailable: {type(tav_res).__name__}"))
+            if you_hits or tav_hits:
+                merged: list[SearchHit] = []
+                seen_u: set[str] = set()
+                cap = max(max_results, 14)
+                for idx in range(max(len(you_hits), len(tav_hits))):
+                    for pool in (you_hits, tav_hits):
+                        if idx < len(pool):
+                            cu = canonicalize_url(pool[idx].url)
+                            if cu and cu not in seen_u:
+                                seen_u.add(cu)
+                                merged.append(pool[idx])
+                                if len(merged) >= cap:
+                                    break
+                    if len(merged) >= cap:
+                        break
+                backend = "you+tavily" if (you_hits and tav_hits) else ("you" if you_hits else "tavily")
+                return merged, warnings, backend
+
         order = [provider] if provider != "auto" else ["you", "brave", "tavily", "serper", "serpapi", "exa", "searxng", "ddg"]
         for p in order:
             try:

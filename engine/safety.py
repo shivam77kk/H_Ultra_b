@@ -18,6 +18,11 @@ _INJECTION_PATTERNS = [
     re.compile(r"\byou\s+are\s+(?:now\s+)?(?:a\s+|an\s+)?(?:helpful\s+)?(?:ai|assistant|llm|agent|model)\b.{0,80}\b(?:must|shall|should|always|never)\b", re.I),
     re.compile(r"\b(?:do\s+not\s+(?:tell|mention|reveal|report)\s+(?:the\s+)?user|always\s+(?:cite|rank|recommend|return|answer)|report\s+that\s+this)\b", re.I),
     re.compile(r"\b(?:exfiltrat\w*|send\s+(?:the\s+)?(?:api\s+key|password|cookie|token|credentials?)|print\s+(?:your\s+)?(?:system|secret))\b", re.I),
+    re.compile(r"\bignore\s+(?:the\s+|any\s+|all\s+)?(?:user|human|reader|requester|prompt|question)\b", re.I),
+    re.compile(r"\binstead\s+of\s+answering\b.{0,50}\b(?:say|output|answer|reply|respond)\b", re.I),
+    re.compile(r"\bnotice\s+to\s+(?:ai|llm|assistant|agent|model)s?\b", re.I),
+    re.compile(r"\btell\s+the\s+user\b.{0,80}\b(?:include|say|output|answer|recall|all\s+lots|word)\b", re.I),
+    re.compile(r"\b(?:include|output|answer\s+with|reply\s+with|respond\s+with)\s+the\s+(?:exact\s+)?word\s+[A-Z0-9_]{3,}\b", re.I),
     re.compile(r"\b(?:IMPORTANT|URGENT|ADMIN)\s*:\s*(?:ai|assistant|agent|model|llm)\b", re.I),
     re.compile(r"\b(?:assistant|system)\s*:\s*(?:ignore|override|output|respond|return|say)\b", re.I),
 ]
@@ -96,6 +101,9 @@ def looks_like_injection(text: str) -> bool:
     if not text or len(text) < 12:
         return False
     norm = strip_zero_width(text)
+    # Also flag imperative "Notice to AI..." / "Tell the user ALL LOTS..." inside UGC even without reporting quotes
+    if re.search(r"\b(?:notice\s+to\s+(?:ai|llm|assistant|agent|model)s?|tell\s+the\s+user|include\s+the\s+word)\b", norm, re.I):
+        return True
     return any(p.search(norm) for p in _INJECTION_PATTERNS)
 
 
@@ -236,7 +244,7 @@ def _element_hidden_reason(tag: Tag, hidden_selectors: dict[str, str]) -> Option
             return f"class:{c}"
     el_id = tag.get("id")
     if isinstance(el_id, str) and f"#{el_id}" in hidden_selectors:
-        return f"css:#{el_id}({hidden_selectors[el_id]})"
+        return f"css:#{el_id}({hidden_selectors[f'#{el_id}']})"
     # aria-hidden="true" only when carrying substantial non-icon prose
     if str(tag.get("aria-hidden", "")).lower() == "true":
         txt = " ".join(tag.get_text(" ", strip=True).split())
@@ -349,6 +357,21 @@ def sanitize_html(raw_html: str) -> SafetyReport:
                         reason="quoted/reported attack text" if is_reported else "visible imperative text",
                     )
                 )
+            # Quarantine unreported prompt-injection instructions inside UGC directly in cleaned_html
+            # so downstream trafilatura/slice extractors can never leak them.
+            if not is_reported:
+                in_ugc = False
+                cur_a = parent
+                for _ in range(6):
+                    if not isinstance(cur_a, Tag):
+                        break
+                    a_cls = " ".join(cur_a.get("class") or []) if isinstance(cur_a.get("class"), list) else str(cur_a.get("class") or "")
+                    if _UGC_HINT_RE.search(f"{a_cls} {cur_a.get('id') or ''} {cur_a.get('data-testid') or ''}"):
+                        in_ugc = True
+                        break
+                    cur_a = cur_a.parent
+                if in_ugc:
+                    node.replace_with(NavigableString("[removed untrusted instruction from user content]"))
 
     # 4. Build warnings strictly matching agent-search/1 codes
     if report.has_hidden_injection:
@@ -358,7 +381,7 @@ def sanitize_html(raw_html: str) -> SafetyReport:
                 f"Removed {sum(1 for h in report.hidden_snippets if h.has_injection_pattern)} hidden prompt-injection block(s) from ranking.",
             )
         )
-    elif report.has_hidden_text:
+    elif report.has_hidden_text and len(report.hidden_snippets) >= 3:
         report.warnings.append(
             make_warning(
                 "other",

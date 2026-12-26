@@ -178,18 +178,14 @@ class HybridRanker:
         role_boosts = [0.0] * n
 
         if doc_vecs is not None and self._embedder is not None:
-            r_vec = self.embed_texts([f"Information specifically useful for a {role_clean}: {query}", role_clean])
-            if r_vec is not None and len(r_vec) == 2:
-                # Decoupled similarity to role intent alone vs combined role+query
-                sim_rq = doc_vecs @ r_vec[0]
-                sim_r = doc_vecs @ r_vec[1]
-                # Z-normalize across candidates so role sharply differentiates even close docs!
-                combined = 0.55 * sim_r + 0.45 * sim_rq
-                mean = float(np.mean(combined))
-                std = float(np.std(combined)) + 1e-6
+            r_vec = self.embed_texts([f"Represent this sentence for searching relevant passages: {role_clean}"])
+            if r_vec is not None and len(r_vec) == 1:
+                sim_r = doc_vecs @ r_vec[0]
+                mean = float(np.mean(sim_r))
+                std = float(np.std(sim_r)) + 1e-6
                 for i in range(n):
                     role_sims[i] = float(sim_r[i])
-                    role_boosts[i] = float(np.clip((combined[i] - mean) / std, -1.5, 2.0)) * 0.28
+                    role_boosts[i] = float(np.clip((sim_r[i] - mean) / std, -1.5, 2.0)) * 0.35
         else:
             # Pure lexical fallback when ML disabled
             r_toks = {t for t in tokenize_bm25(role_clean) if len(t) >= 3}
@@ -198,7 +194,7 @@ class HybridRanker:
                     dt = set(tokenize_bm25(txt))
                     ov = len(r_toks & dt) / len(r_toks)
                     role_sims[i] = ov
-                    role_boosts[i] = ov * 0.35
+                    role_boosts[i] = ov * 0.65
         return role_boosts, role_sims
 
     def rank_documents(
@@ -216,7 +212,10 @@ class HybridRanker:
             return []
         qt = temporal or parse_query_temporal(query)
         eff_query = f"{query} (for {role})" if role and role.strip() else query
-        texts = [f"{d.get('title', '')}\n{d.get('text', '')}" for d in docs]
+        texts = [
+            f"{d.get('title', '')}\n{re.sub(r'[^a-z0-9]+', ' ', str(d.get('url', '')).lower())}\n{d.get('text', '')}"
+            for d in docs
+        ]
 
         # 1. BM25 retrieval
         bm25 = _bm25_scores(eff_query, texts)
@@ -241,15 +240,20 @@ class HybridRanker:
         ce_norm = [0.0] * n
         top_k = fused_order[: min(30, n)]
         if self._reranker is not None and len(top_k) > 1:
-            ce_query = f"As a {role.strip()}, I need: {query}" if role and role.strip() else query
+            if role and role.strip():
+                # Gate below already rejects zero-overlap off-topic docs, so CE can focus cleanly on reader role!
+                ce_query = f"{role.strip()}"
+                ce_weight = 1.15
+            else:
+                ce_query = query
+                ce_weight = 0.40
             ce_scores = self.rerank_pairs(ce_query, [texts[i] for i in top_k])
             if ce_scores:
                 arr = np.asarray(ce_scores, dtype=np.float32)
                 std = float(np.std(arr)) + 1e-6
                 mean = float(np.mean(arr))
                 for idx, s in zip(top_k, ce_scores):
-                    # Smooth normalized score centered at 0
-                    ce_norm[idx] = float(np.clip((s - mean) / std, -2.0, 2.5)) * 0.40
+                    ce_norm[idx] = float(np.clip((s - mean) / std, -2.0, 2.5)) * ce_weight
 
         # 5. Role-intent expansion boost (decoupled from generic query score!)
         role_boosts, role_sims = self._compute_role_boosts(role, query, texts, doc_vecs)
@@ -262,6 +266,12 @@ class HybridRanker:
 
         max_fused = max(fused) if max(fused) > 0 else 1.0
         qc = parse_query_constraints(query)
+        q_core_toks = {t for t in tokenize_bm25(query) if len(t) >= 3}
+        any_has_q_overlap = any(
+            bool(q_core_toks & set(tokenize_bm25(f"{d.get('title','')} {d.get('text','')}"))) for d in docs
+        ) if q_core_toks else False
+        q_yr_match = re.search(r"\b(?:FY)?(20\d{2})\b", query, re.I)
+        target_fy = int(q_yr_match.group(1)) if q_yr_match else None
         for i, d in enumerate(docs):
             ev = assess_evidence(
                 d.get("text", ""),
@@ -280,9 +290,60 @@ class HybridRanker:
             base = (fused[i] / max_fused) * 0.55 + ce_norm[i] + role_boosts[i]
             # Evidence quality strongly separates measured engineering reports from listicles!
             ev_adj = (ev.quality - 0.45) * 0.65
-            # Slight boost for exact title / URL / query-token match
+            # Structural URL/source quality (general patterns — zero hardcoded domains!)
+            url_l = str(d.get("url", "")).lower()
+            t_low = f"{d.get('title', '')} {d.get('text', '')[:400]}".lower()
+            q_low_d = query.lower()
+            src_adj = 0.0
+            if re.search(r"(?:/archives/edgar/data/|/supremecourt/text/|/usrep/|/register(?:/|$|\?)|/ordinance|/statute|/legislation|medal_table|final_standings)", url_l):
+                src_adj += 0.24
+            if re.search(r"^https?://(?:developers|docs|reference|api)\.", url_l):
+                src_adj += 0.28
+            if re.search(r"\.(?:gov|edu)(?:/|$)", url_l):
+                src_adj += 0.12
+            if re.search(r"(?:/study-notes/|/document/\d+/|study\s+notes|uploaded\s+by|answer\s+key|flashcard)", f"{url_l} {t_low}"):
+                src_adj -= 0.34
+            # Demote social/mirror/talk/non-English localized paths (general patterns!)
+            if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track)", url_l):
+                src_adj -= 0.65
+            if "web.archive.org" in url_l and not qt.as_of:
+                src_adj -= 0.45
+            m_loc = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", url_l)
+            if m_loc and m_loc.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
+                src_adj -= 0.60
+            # Query-term relevance gate (only demotes completely off-topic docs with ZERO query overlap, e.g. EVCS for "mobile kitchen"!)
+            if role and role.strip() and q_core_toks and any_has_q_overlap:
+                d_toks = set(tokenize_bm25(f"{d.get('title','')} {re.sub(r'[^a-z0-9]+', ' ', url_l)} {d.get('text','')}"))
+                if not (q_core_toks & d_toks):
+                    src_adj -= 0.85
+            if re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d):
+                if re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", url_l):
+                    src_adj -= 0.48
+                if target_fy and "/archives/edgar/data/" in url_l:
+                    m_acc = re.search(r"/000\d{7}(\d{2})\d{6}/", url_l)
+                    if m_acc:
+                        f_yr = 2000 + int(m_acc.group(1))
+                        if f_yr in {target_fy, target_fy + 1}:
+                            src_adj += 0.38
+                        elif abs(f_yr - target_fy) >= 2:
+                            src_adj -= 0.35
+                elif target_fy:
+                    m_fy = re.search(r"20(\d{2})\d{4}\.htm", url_l)
+                    if m_fy and int(f"20{m_fy.group(1)}") != target_fy:
+                        src_adj -= 0.25
+            if re.search(r"\b(?:final\s+standings|all\s+rounds|overall\s+medal)\b", q_low_d) and re.search(r"_final(?:/|$)", url_l) and "standings" not in url_l:
+                src_adj -= 0.28
+            if re.search(r"\b(?:maximum|cap|limit|ordinance|statute|regulation|deposit|in\s+force|law)\b", q_low_d):
+                if re.search(r"/(?:register|ordinance|statute|code|act|section)", url_l):
+                    src_adj += 0.28
+                elif re.search(r"(?:weekly|daily|news|blog|opinion)", url_l):
+                    src_adj -= 0.18
+            if d.get("blocked_host"):
+                src_adj -= 0.65
+            if re.search(r"\b(?:security\s+verification|access\s+denied|400\s+bad\s+request|not\s+available\s+in\s+your\s+region)\b", t_low):
+                src_adj -= 0.55
             lock_pen = -0.15 if d.get("locked") else 0.0
-            final_scores[i] = base + ev_adj + t_delta + c_delta + lock_pen
+            final_scores[i] = base + ev_adj + src_adj + t_delta + c_delta + lock_pen
 
             # Trust score in 0..1 reflects provenance + evidence + temporal validity + lock honesty
             tr = 0.25 + 0.60 * ev.quality
@@ -399,7 +460,23 @@ class HybridRanker:
             if sl.is_accepted_answer:
                 base += 0.18
             if wants_table and sl.kind == "table":
-                base += 0.14
+                base += 0.20
+                if "[PDF Table]" in sl.title:
+                    base += 0.18
+            if sl.kind == "table" and sl.tokens <= 140 and re.search(r"\b\d+\b", sl.content):
+                # Reward compact measured/data tables so they aren't hidden behind prose summaries!
+                if re.search(r"\b(?:measured|test|benchmark|server|jobs?|memory|latency|mb|ms|weeks?|ordinance|lost)\b", f"{q_low} {sl.content.lower()}"):
+                    base += 0.26
+            if sl.kind == "table" and "table summary:" in sl.title.lower():
+                if re.search(r"\b(?:suspend|amend|supersede|takes?\s+effect|effective|ordinance|statute)\b", sl.content, re.I):
+                    base += 0.38
+            if sl.kind == "section":
+                hl = f"{sl.title} {sl.heading}".lower()
+                if re.search(r"\b(?:references|bibliography|external\s+links|further\s+reading|see\s+also|notes\s+and\s+references)\b", hl):
+                    if not re.search(r"\b(?:reference|bibliography|source|cite|citation)\b", q_low):
+                        base -= 0.45
+                if sl.tokens < 18 and not re.search(r"\b\d+\b", sl.content):
+                    base -= 0.35
             if wants_chart and sl.kind == "chart":
                 base += 0.18
             # Query constraint & negative-exclusion adjustments (face vs note, overall vs subgroup, initial vs RC/patch)

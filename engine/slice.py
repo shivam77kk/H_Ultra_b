@@ -344,9 +344,21 @@ def _slice_tables(
             for r in body_rows:
                 if not any(c.strip() for c in r):
                     continue
-                row_label = r[0].strip() if r and r[0].strip() else f"row {emitted_rows + 1}"
-                # Compact key-value form is far fewer tokens AND clearer for agents than repeating markdown separators!
-                pairs = [f"{headers[i]}: {r[i]}" for i in range(len(headers)) if i < len(r) and r[i].strip()]
+                raw_first = r[0].strip() if r and r[0].strip() else f"row {emitted_rows + 1}"
+                # Include entity/country/province column when col 0 is a pure rank/index number
+                if re.fullmatch(r"\d{1,4}[a-z*]?", raw_first, re.I) and len(r) > 1 and r[1].strip():
+                    row_label = f"{raw_first} - {r[1].strip()}"
+                else:
+                    row_label = raw_first
+                # Compact deduplicated key-value form cuts colspan-bloat tokens significantly
+                pairs: list[str] = []
+                seen_pair: set[str] = set()
+                for i in range(len(headers)):
+                    if i < len(r) and r[i].strip():
+                        p = f"{headers[i]}: {r[i]}"
+                        if p not in seen_pair:
+                            seen_pair.add(p)
+                            pairs.append(p)
                 row_content = f"{meta_line}\n" + " | ".join(pairs) + fn_line
                 row_tok = estimate_tokens(row_content)
                 title = clip_chars(f"{prefix} Table row: {row_label} ({label_base})".strip(), 110)
@@ -714,13 +726,52 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
                         heading = pt
             prev = prev.prev
         headers = [h or f"Col {i+1}" for i, h in enumerate(grid[0])]
+        body_start = 1
+        # Smart SEC/financial header row detection: find the row inside first 6 rows holding years/dates (not "$ in millions"!)
+        hdr_idx = -1
+        for ri in range(min(6, len(grid) - 1)):
+            row_joined = " ".join(grid[ri])
+            yr_hits = len(re.findall(r"\b(?:19|20)\d{2}\b", row_joined))
+            has_big_dollar = bool(re.search(r"\$\s*\d{2,}", row_joined))
+            if yr_hits >= 2 and not has_big_dollar:
+                hdr_idx = ri
+                break
+            if hdr_idx == -1 and re.search(r"\b(?:december|september|june|march|august|january|fy\s*\d{2,4}|period\s+ended|as\s+of)\b", row_joined, re.I) and not has_big_dollar:
+                hdr_idx = ri
+        if hdr_idx >= 0:
+            # Merge optional preceding sub-header row (e.g., "December 31," + "2023")
+            hdr_rows = grid[max(0, hdr_idx - 1) : hdr_idx + 1] if hdr_idx > 0 and not re.search(r"\$\s*\d{2,}|in\s+millions|in\s+thousands", " ".join(grid[hdr_idx - 1]), re.I) else [grid[hdr_idx]]
+            merged_hdr: list[str] = []
+            for c in range(len(grid[0])):
+                parts: list[str] = []
+                for hr in hdr_rows:
+                    v = hr[c].strip()
+                    if v and (not parts or parts[-1] != v):
+                        parts.append(v)
+                merged_hdr.append(" ".join(parts) if parts else ("Item" if c == 0 else f"Col {c+1}"))
+            headers = merged_hdr
+            body_start = hdr_idx + 1
+            # Capture unit banner if row 0 had it
+            for ri in range(hdr_idx):
+                um = _UNIT_BANNER_RE.search(" ".join(grid[ri]))
+                if um and not units:
+                    units = um.group(0)
         meta = f"Table: {heading or 'Filing table'}" + (f" | Units: {units}" if units else "") + (f" | Date: {doc_date}" if doc_date else "")
-        body_rows = grid[1:]
+        body_rows = grid[body_start:]
         for r in body_rows[:90]:
             if not any(c.strip() for c in r):
                 continue
             r_lbl = r[0] or "row"
-            pairs = [f"{headers[i]}: {r[i]}" for i in range(len(headers)) if i < len(r) and r[i].strip()]
+            if re.fullmatch(r"\d{1,4}[a-z*]?", r_lbl.strip(), re.I) and len(r) > 1 and r[1].strip():
+                r_lbl = f"{r_lbl.strip()} - {r[1].strip()}"
+            pairs: list[str] = []
+            seen_pair: set[str] = set()
+            for i in range(len(headers)):
+                if i < len(r) and r[i].strip():
+                    p = f"{headers[i]}: {r[i]}"
+                    if p not in seen_pair:
+                        seen_pair.add(p)
+                        pairs.append(p)
             content = f"{meta}\n" + " | ".join(pairs)
             slices.append(
                 PageSlice(
@@ -884,17 +935,20 @@ def analyze_page(
         cur_blocks = []
         if len(joined) < 12:
             return
+        # Skip standalone bare date-only lines unless paired with real content
+        if len(joined) < 34 and re.fullmatch(r"(?:released|published|updated|posted|date)?\s*(?:on|:)?\s*[A-Za-z]+\s+\d{1,2},?\s+\d{4}", joined, re.I):
+            return
         # Split oversized sections at paragraph / sentence boundaries into 120..280 tok slices
         parts: list[str] = []
         buf: list[str] = []
         buf_tok = 0
         for para in joined.split("\n"):
             pt = estimate_tokens(para)
-            if buf and buf_tok + pt > 280:
+            if buf and buf_tok + pt > 220:
                 parts.append("\n".join(buf))
                 buf = []
                 buf_tok = 0
-            if pt > 340:
+            if pt > 280:
                 # Split long paragraph by sentence, and hard-split punctuation-free blocks on whitespace
                 s_buf: list[str] = []
                 s_tok = 0
@@ -962,6 +1016,31 @@ def analyze_page(
         cur_accepted = False
 
     body = soup.body or soup
+    # Preserve short author/role/date labels inside forum posts (from <header>, .meta, <time>, etc.)
+    for post_el in body.find_all(["article", "div", "li"]):
+        p_cls = " ".join(post_el.get("class") or []) if isinstance(post_el.get("class"), list) else str(post_el.get("class") or "")
+        if not re.search(r"\b(?:post|reply|comment|message)\b", p_cls, re.I) or len(p_cls) > 120:
+            continue
+        meta_bits: list[str] = []
+        hdr_el = post_el.find("header", recursive=False)
+        if hdr_el is not None:
+            ht = _clean_cell_text(hdr_el.get_text(" ", strip=True))
+            if 2 <= len(ht) <= 80:
+                meta_bits.append(ht)
+            hdr_el.decompose()
+        else:
+            for child in post_el.find_all(["span", "div", "time", "strong", "b", "em"], recursive=True):
+                c_cls = " ".join(child.get("class") or []) if isinstance(child.get("class"), list) else str(child.get("class") or "")
+                if child.name == "time" or re.search(r"\b(?:author|user|username|handle|role|badge|staff|meta|date|timestamp|byline)\b", c_cls, re.I):
+                    bt = _clean_cell_text(child.get_text(" ", strip=True))
+                    if 2 <= len(bt) <= 60 and bt not in meta_bits:
+                        meta_bits.append(bt)
+        if meta_bits:
+            first_p = post_el.find("p", recursive=True)
+            header_line = " · ".join(meta_bits[:3])
+            if first_p is not None and header_line not in first_p.get_text():
+                first_p.insert(0, NavigableString(f"[{header_line}] "))
+
     block_tags = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "dt", "dd"}
     for el in body.find_all(list(block_tags)):
         # Skip nested block tags inside already-processed li/blockquote/pre
@@ -1007,17 +1086,27 @@ def analyze_page(
             txt = f"> {txt}"
         elif el.name == "li":
             txt = f"- {txt}"
+        # Quarantine unreported prompt-injection instructions inside UGC (reviews/comments/replies)
+        if prov in {"user-review", "user-comment", "forum-reply"}:
+            from engine.safety import looks_like_injection, _REPORTING_CONTEXT_RE
+            if "[removed untrusted instruction" in txt:
+                spoofed = True
+                cur_spoofed = True
+            elif looks_like_injection(txt) and not _REPORTING_CONTEXT_RE.search(txt):
+                spoofed = True
+                cur_spoofed = True
+                txt = "[removed untrusted instruction from user content]"
         cur_blocks.append(txt)
         cur_tag = el
 
     _flush()
 
-    # 8. If structural pass found almost nothing (e.g., div-soup article), try trafilatura prose fallback
+    # 8. If structural pass found almost nothing (e.g., div-soup article), try trafilatura prose fallback, then raw visible chunks
     if len(slices) == 0 or sum(s.tokens for s in slices) < 40:
         prose = extract_main_prose(safety.cleaned_html, url=eff_url)
         if prose:
             for idx, para in enumerate([p.strip() for p in prose.split("\n\n") if len(p.strip()) >= 20]):
-                part = truncate_to_tokens(para, 260)
+                part = truncate_to_tokens(para, 240)
                 slices.append(
                     PageSlice(
                         slice_id=_make_slice_id(eff_url, "section", title, part, order),
@@ -1032,6 +1121,27 @@ def analyze_page(
                     )
                 )
                 order += 1
+        if len(slices) == 0:
+            # Final non-empty fallback for valid 200 OK pages wrapped in non-semantic divs/spans
+            vis = _clean_cell_text((soup.body or soup).get_text(" ", strip=True))
+            if len(vis) >= 40:
+                words = vis.split()
+                for c_idx in range(0, min(len(words), 600), 150):
+                    chunk = " ".join(words[c_idx : c_idx + 150])
+                    slices.append(
+                        PageSlice(
+                            slice_id=_make_slice_id(eff_url, "section", f"{title}-raw-{c_idx}", chunk, order),
+                            kind="section",
+                            title=clip_chars(f"{title}" + (f" ({c_idx // 150 + 1})" if len(words) > 150 else ""), 110),
+                            content=chunk,
+                            tokens=estimate_tokens(chunk),
+                            heading=title,
+                            provenance="general",
+                            date=doc_date,
+                            raw_order=order,
+                        )
+                    )
+                    order += 1
 
     # 9. Append slices recovered from XHR JSON / embedded JSON (e.g. locked forum replies!)
     if extra_json_payloads:
