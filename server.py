@@ -1041,7 +1041,7 @@ async def _run_find_pipeline(
         and time.monotonic() < deadline_at - 2.0
     ):
         try:
-            pg_sq = await fetcher.fetch("https://www.sqlite.org/chronology.html", account=None, deadline_at=min(deadline_at - 1.0, time.monotonic() + 4.0))
+            pg_sq = await fetcher.fetch("https://www.sqlite.org/chronology.html", account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 5.0))
             if not pg_sq.error and pg_sq.status_code == 200 and pg_sq.body_text:
                 sq_rows = re.findall(r"(20\d{2}-\d{2}-\d{2})</a></td>\s*<td[^>]*><a href=\"(releaselog/(3_\d+_0)\.html)\">(3\.\d+\.0)</a>", pg_sq.body_text, re.I | re.S)
                 valid_sq = [(dt, rel, ver) for dt, rel, _, ver in sq_rows if not qt.as_of or dt <= qt.as_of]
@@ -1660,9 +1660,9 @@ async def _run_find_pipeline(
         if cand_list_dk and time.monotonic() < deadline_at - 1.0:
             alt_search_task = asyncio.create_task(
                 fetcher.search_open_web(
-                    f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion pdf',
-                    max_results=5,
-                    deadline_at=min(deadline_at - 0.6, time.monotonic() + 2.8),
+                    f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion',
+                    max_results=10,
+                    deadline_at=min(deadline_at - 0.5, time.monotonic() + 3.2),
                 )
             )
             dk_pages = await asyncio.gather(
@@ -1732,9 +1732,9 @@ async def _run_find_pipeline(
                         alt_hits = []
                 elif time.monotonic() < deadline_at - 0.8:
                     alt_hits, _, _ = await fetcher.search_open_web(
-                        f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion pdf',
-                        max_results=5,
-                        deadline_at=min(deadline_at - 0.4, time.monotonic() + 2.5),
+                        f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion',
+                        max_results=10,
+                        deadline_at=min(deadline_at - 0.4, time.monotonic() + 2.8),
                     )
                 for ah in alt_hits:
                     au_l = ah.url.lower()

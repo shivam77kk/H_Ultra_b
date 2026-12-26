@@ -160,6 +160,8 @@ class HybridRanker:
                     seen_miss[k] = len(miss_txts)
                     miss_pos.append(idx)
                     miss_txts.append(texts[idx][:900])
+            batch_keys = set(keys)
+            out_map: dict[str, np.ndarray] = {k: self._txt_vec_cache[k] for k in keys if k in self._txt_vec_cache}
             if miss_txts:
                 vecs_m = self._embedder.encode(
                     miss_txts,
@@ -169,10 +171,13 @@ class HybridRanker:
                 )
                 arr_m = np.asarray(vecs_m, dtype=np.float32)
                 for k, v in zip([keys[p] for p in miss_pos], arr_m):
+                    out_map[k] = v
                     if len(self._txt_vec_cache) > 2048:
-                        self._txt_vec_cache.pop(next(iter(self._txt_vec_cache)), None)
+                        evict_k = next((ek for ek in self._txt_vec_cache if ek not in batch_keys), None)
+                        if evict_k is not None:
+                            self._txt_vec_cache.pop(evict_k, None)
                     self._txt_vec_cache[k] = v
-            return np.asarray([self._txt_vec_cache[k] for k in keys], dtype=np.float32)
+            return np.asarray([out_map[k] for k in keys], dtype=np.float32)
 
     def rerank_pairs(self, query: str, texts: list[str]) -> Optional[list[float]]:
         if self._reranker is None or not texts:
@@ -762,6 +767,8 @@ class HybridRanker:
                 if re.search(r"(?:aclanthology\.org|/proceedings/|front[-_]?matter|\.0\.pdf)", url_l):
                     src_adj += 1.00
             if re.search(r"\b(?:lts\s+series|release\s+notes|initial\s+stable|minor\s+series|first\s+stable|x\.y\.0)\b", q_low_d):
+                if re.search(r"/(?:dl|downloads)/?$", url_l) and any(re.search(r"/(?:blog|doc)/go\d+\.\d+|/releases/\d+\.\d+", str(d0.get("url", "")).lower()) for d0 in docs):
+                    src_adj -= 3.00
                 if re.search(r"(?:/doc/devel/release|/downloads/releases|/releaselog/|/chronology|/download/(?:\?|$))", url_l):
                     src_adj += 0.40
                 # Prefer direct per-version /releaselog/X_Y_0.html over aggregate chronology.html when both exist
@@ -946,6 +953,8 @@ class HybridRanker:
                         src_adj -= 3.20
             if d.get("exact_bio_match") is True or d.get("exact_release_match") is True:
                 src_adj += 12.00
+            if d.get("docket_verified") is True:
+                src_adj += 5.00
             # Demote ticket resellers and medical/paywall stub pages
             if re.search(r"(?:-tickets\.com|getyourguide\.com|viator\.com|klook\.com|tiqets\.com)", url_l):
                 src_adj -= 1.40
