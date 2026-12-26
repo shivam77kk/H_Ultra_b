@@ -648,6 +648,37 @@ def test_v12_standings_over_final_and_heuristic_freshness_10pct() -> None:
     assert "10 percent" in pa.slices[top[0]].content
 
 
+def test_v13_court_docket_exclusion_medal_table_isolation_and_face_bs_vs_income() -> None:
+    """Regression V13: exclude DocketPDF & wrong-case opinions, isolate medal_table, prefer Balance Sheet over income statement."""
+    r = HybridRanker()
+    docs_c = [
+        {"url": "https://www.supremecourt.gov/DocketPDF/23/23-6740/cert.pdf", "title": "Cert Petition", "text": "Miranda v. Arizona 384 U.S. 436"},
+        {"url": "https://www.supremecourt.gov/opinions/22pdf/600us1r53.pdf", "title": "Students for Fair Admissions", "text": "cites Brown v. Board"},
+        {"url": "https://tile.loc.gov/storage-services/service/ll/usrep/usrep384/usrep384436/usrep384436.pdf", "title": "Miranda v. Arizona", "text": "Miranda v. Arizona 384 U.S. 436 majority opinion"},
+    ]
+    res_c = r.rank_documents("Miranda v. Arizona 384 U.S. 436 majority opinion", docs_c)
+    assert len(res_c) == 1 and "usrep384" in docs_c[res_c[0].index]["url"]
+
+    docs_m = [
+        {"url": "https://en.wikipedia.org/wiki/1992_Summer_Olympics", "title": "1992 Summer Olympics", "text": "Barcelona 1992 overall medal table France"},
+        {"url": "https://en.wikipedia.org/wiki/1992_Summer_Olympics_medal_table", "title": "1992 Summer Olympics medal table", "text": "Barcelona 1992 overall medal table France bronze"},
+    ]
+    res_m = r.rank_documents("1992 Barcelona Summer Olympics overall medal table France bronze", docs_m)
+    assert len(res_m) == 1 and "medal_table" in docs_m[res_m[0].index]["url"]
+
+    html_ibm = """<html><body>
+      <table><thead><tr><th>For the year ended December 31</th><th>2023</th><th>2022</th></tr></thead>
+      <tbody><tr><td>Deferred taxes</td><td>(1,114)</td><td>(2,726)</td></tr></tbody></table>
+      <h2>Consolidated Balance Sheets</h2>
+      <table><thead><tr><th>At December 31</th><th>2023</th><th>2022</th></tr></thead>
+      <tbody><tr><td>Deferred tax assets</td><td>6,468</td><td>6,078</td></tr></tbody></table>
+    </body></html>"""
+    pa_ibm = analyze_page(html_ibm, "https://sec.gov/ibm.htm")
+    top_ibm = r.rank_slices("IBM 2023 Consolidated Balance Sheet Deferred tax assets", pa_ibm.slices, max_items=2)
+    assert "6,468" in pa_ibm.slices[top_ibm[0]].content
+
+
+
 @pytest.mark.asyncio
 async def test_v121_public_extract_fallback_only_for_anon_400_403(site_factory) -> None:
     """Regression V12.1: sanctioned search-index extract fallback serves public 400/403 but NEVER overrides auth/401."""

@@ -126,6 +126,11 @@ class HybridRanker:
                     local_files_only=local_only,
                 )
                 self._device = dev
+                if dev == "cpu":
+                    try:
+                        torch.set_num_threads(2)
+                    except Exception:  # noqa: BLE001
+                        pass
                 # Quick warmup forward pass so first real request doesn't pay MPS shader compilation
                 _ = self._embedder.encode(["warmup"], normalize_embeddings=True, show_progress_bar=False)
                 _ = self._reranker.predict([["warmup", "warmup"]], show_progress_bar=False)
@@ -234,7 +239,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum)\.|^https?://youtu\.be/|baike\.baidu\.com)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd)\.|^https?://youtu\.be/|baike\.baidu\.com)", u):
                 return True
             # Prefer official English pages, drop underscore locales (fr_fr, zh_cn) too!
             m_l = re.search(r"(?:^|/|\?|&)(?:hl=)?([a-z]{2}[-_][a-z]{2})(?:/|$|\?|&)", u)
@@ -272,12 +277,21 @@ class HybridRanker:
         # drop secondary encyclopedias/blogs so agents cite the actual court opinion!
         is_court_q = bool(re.search(r"\b(?:\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+|majority\s+opinion)\b", q_low_d))
         if is_court_q:
+            m_party = re.search(r"\b([a-z]{4,})\s+v\.\s+", q_low_d)
+            party_tok = m_party.group(1) if m_party else ""
             prim_court = [
                 i for i in (clean_orig or list(range(n)))
-                if re.search(r"(?:tile\.loc\.gov/.*?usrep|law\.cornell\.edu/supremecourt|supremecourt\.gov|uscourts\.gov|courtlistener\.com|justia\.com/cases)", str(docs[i].get("url", "")).lower())
+                if re.search(r"(?:tile\.loc\.gov/.*?usrep|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|uscourts\.gov|courtlistener\.com|justia\.com/cases)", str(docs[i].get("url", "")).lower())
+                and "/docketpdf/" not in str(docs[i].get("url", "")).lower()
+                and (not party_tok or party_tok in f"{docs[i].get('title','')} {docs[i].get('url','')}".lower())
             ]
             if prim_court:
                 clean_orig = prim_court
+        # On "medal table" queries, drop general event overview articles when a dedicated medal_table page exists
+        if "medal table" in q_low_d:
+            mt_only = [i for i in (clean_orig or list(range(n))) if "medal_table" in str(docs[i].get("url", "")).lower() or "/medals" in str(docs[i].get("url", "")).lower()]
+            if mt_only:
+                clean_orig = mt_only
         if role and role.strip() and q_core_toks:
             pool_idx = clean_orig or list(range(n))
             on_topic = [
@@ -643,7 +657,7 @@ class HybridRanker:
                 c_low_s = sl.content.lower()
                 if re.search(r"\b(?:index\s+to\s+consolidated|balance\s+at\s+(?:august|december|june|september|january)|statements?\s+of\s+operations\s+for\s+the\s+years\s+ended)\b", c_low_s):
                     base -= 0.65
-                if qc.wants_face_table and re.search(r"\b(?:cash\s+flows?|operating\s+activities|fiscal\s+years?\s+ended|adjustments\s+to\s+reconcile)\b", c_low_s):
+                if qc.wants_face_table and re.search(r"\b(?:cash\s+flows?|operating\s+activities|fiscal\s+years?\s+ended|for\s+the\s+year\s+ended|adjustments\s+to\s+reconcile)\b", c_low_s):
                     base -= 0.75
                 if qc.wants_face_table and "| ) |" in sl.content:
                     base -= 0.60

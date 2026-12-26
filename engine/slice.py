@@ -510,7 +510,7 @@ def analyze_pdf(
     final_url: str = "",
     extra_warnings: Optional[list[WarningItem]] = None,
     query_as_of: Optional[str] = None,
-    max_pages: int = 80,
+    max_pages: int = 45,
 ) -> PageAnalysis:
     """Extract multi-column text and structured tables from PDF bytes using PyMuPDF."""
     import pymupdf

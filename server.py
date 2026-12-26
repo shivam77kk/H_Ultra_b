@@ -738,24 +738,31 @@ async def inspect_endpoint(req: InspectRequest):
         # Multi-row exact-item pairing (handles "Cash and cash equivalents" + "Short-term investments",
         # "real" + "double precision" + "numeric", "Inventories" + "Total current assets", "Japan" + "Spain"!)
         q_low_m = req.query.lower()
-        q_ent_words = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", req.query)}
+        q_ent_words = {w.lower() for w in re.findall(r"[A-Za-z0-9\-]{3,}", req.query)}
         matched_rows: list[tuple[str, PageSlice]] = []
         seen_ents: set[str] = set()
-        for idx_r in ordered_idx[:6]:
+        # Scan ordered_idx first, then remaining table rows so a requested row like "real" or "Short-term investments"
+        # is never dropped just because MAX_OUTLINE_SLICES=5 pushed it to slot #6!
+        scan_indices = list(ordered_idx[:6]) + [
+            i for i, sl in enumerate(analysis.slices)
+            if i not in ordered_idx[:6] and sl.kind == "table" and sl.raw_order >= 0 and sl.tokens <= 95
+        ][:120]
+        for idx_r in scan_indices:
             sr = analysis.slices[idx_r]
             if sr.kind != "table" or sr.tokens > 95 or "table summary:" in sr.title.lower():
                 continue
-            m_ent = re.search(r"(?:Table row|Record):\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z][A-Za-z0-9,\s\-]{2,34}?)(?:\s*[‡*†(]|$)", sr.title)
+            m_ent = re.search(r"(?:Table row|Record):\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z0-9][A-Za-z0-9,\s\-]{2,34}?)(?:\s*[‡*†(]|$)", sr.title)
             if not m_ent:
                 continue
             ent = m_ent.group(1).strip()
             ent_l = ent.lower()
-            if ent_l in seen_ents:
+            if ent_l in seen_ents or re.fullmatch(r"\d{1,4}", ent_l) and not re.search(rf"\b{re.escape(ent_l)}\b", q_low_m):
                 continue
-            # Require strong row-name match (full phrase OR >= 2 query tokens, or >=1 for short names like "Japan"/"real")
-            ent_toks = [w for w in re.findall(r"[a-z]{3,}", ent_l)]
+            ent_toks = [w for w in re.findall(r"[a-z0-9\-]{3,}", ent_l)]
             hit_toks = sum(1 for w in ent_toks if w in q_ent_words)
-            if (len(ent_l) >= 4 and ent_l in q_low_m) or (len(ent_toks) == 1 and hit_toks == 1) or hit_toks >= 2:
+            # Only match single-word entities on exact word boundary in query (never match stray substrings!)
+            exact_phrase = bool(len(ent_l) >= 3 and re.search(rf"\b{re.escape(ent_l)}\b", q_low_m))
+            if exact_phrase or (len(ent_toks) >= 2 and hit_toks >= 2 and not re.search(r"\b(?:total|assets|balance|table|year|date|name|item|million|thousand)\b", ent_l)):
                 seen_ents.add(ent_l)
                 matched_rows.append((ent, sr))
             if len(matched_rows) >= 4:
