@@ -75,6 +75,7 @@ class Settings:
     brave_api_key: str = field(default_factory=lambda: os.getenv("BRAVE_API_KEY", "").strip())
     tavily_api_key: str = field(default_factory=lambda: os.getenv("TAVILY_API_KEY", "").strip())
     serper_api_key: str = field(default_factory=lambda: os.getenv("SERPER_API_KEY", "").strip())
+    serpapi_api_key: str = field(default_factory=lambda: os.getenv("SERPAPI_API_KEY", "").strip())
     exa_api_key: str = field(default_factory=lambda: os.getenv("EXA_API_KEY", "").strip())
     searxng_url: str = field(default_factory=lambda: os.getenv("SEARXNG_URL", "").strip())
     local_corpus_dir: str = field(default_factory=lambda: os.getenv("LOCAL_CORPUS_DIR", "").strip())
