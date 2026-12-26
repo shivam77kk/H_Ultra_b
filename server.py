@@ -2693,22 +2693,25 @@ async def inspect_endpoint(req: InspectRequest):
     if merged_child_ids:
         ordered_idx = [i for i in ordered_idx if analysis.slices[i].slice_id not in merged_child_ids]
 
-    # Trim outline to 2 on medal_table/census, 3 on single-table exact-row matches (SEC 10-K/IANA/PG)
+    # Trim outline to 2 on medal_table/census, 3 on non-UGC/non-release-notes/non-rule-timeline pages
+    # (R45+R46 telemetry: 365/365 open-web /open calls picked rank 0; only UGC review and release-notes pages opened rank >= 1.)
     cap_out = settings.max_outline_slices
-    if ordered_idx and analysis.slices[ordered_idx[0]].kind == "table":
+    has_ugc = any(s.provenance in {"user-review", "user-comment", "forum-reply", "quoted"} for s in analysis.slices)
+    is_rel_notes = bool(re.search(r"\b(?:release\s+notes|changelog|upgrading)\b", analysis.title, re.I))
+    has_rules = bool(analysis.rule_events)
+    if ordered_idx:
         u_low_o = analysis.final_url.lower()
-        if ("medal_table" in u_low_o or "_census" in u_low_o) and analysis.slices[ordered_idx[0]].tokens <= 110:
+        if analysis.slices[ordered_idx[0]].kind == "table" and ("medal_table" in u_low_o or "_census" in u_low_o) and analysis.slices[ordered_idx[0]].tokens <= 110:
             cap_out = min(cap_out, 2)
-        elif ("/archives/edgar/" in u_low_o or re.search(r"/docs/\d+/[a-z0-9\-]+\.html", u_low_o)) and analysis.slices[ordered_idx[0]].tokens <= 180:
+        elif not has_ugc and not is_rel_notes and not has_rules:
             cap_out = min(cap_out, 3)
-        elif analysis.slices[ordered_idx[0]].tokens <= 120:
-            cap_out = min(cap_out, 4)
     ordered_idx = ordered_idx[:cap_out]
+    title_clip = 110 if (has_ugc or is_rel_notes or has_rules) else 72
     outline = [
         OutlineItem(
             slice_id=analysis.slices[i].slice_id,
             kind=analysis.slices[i].kind,
-            title=analysis.slices[i].title,
+            title=clip_chars(analysis.slices[i].title, title_clip),
             tokens=analysis.slices[i].tokens,
         )
         for i in ordered_idx

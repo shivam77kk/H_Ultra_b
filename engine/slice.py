@@ -69,10 +69,8 @@ class PageAnalysis:
 
 def _make_slice_id(url: str, kind: SliceKind, label: str, content_head: str, idx: int) -> str:
     path = urlsplit(url).path or "/"
-    slug = _SLUG_RE.sub("-", label.lower()).strip("-")[:28] or kind
     digest = hashlib.sha1(f"{path}|{kind}|{label}|{content_head[:180]}|{idx}".encode("utf-8")).hexdigest()[:10]
-    sid = f"{kind[0]}-{slug}-{digest}"
-    return sid[:200]
+    return f"{kind[0]}-{digest}"
 
 
 def _clean_cell_text(text: str) -> str:
