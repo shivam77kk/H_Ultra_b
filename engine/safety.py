@@ -278,12 +278,12 @@ def sanitize_html(raw_html: str) -> SafetyReport:
     report = SafetyReport(cleaned_html=raw_html)
     if not raw_html:
         return report
-    if len(raw_html) > 12_000_000:
+    if len(raw_html) > 12_000_000 or raw_html.lstrip().startswith("<?xml"):
         cleaned_big = re.sub(r"<!--.*?-->", " ", raw_html, flags=re.S)
         report.cleaned_html = cleaned_big
         if looks_like_injection(cleaned_big[:150_000]):
             report.has_hidden_injection = True
-            report.warnings.append(make_warning("injection", "Large HTML (>12 MB) contains instruction-like text; treated strictly as untrusted data."))
+            report.warnings.append(make_warning("injection", "Document contains instruction-like text; treated strictly as untrusted data."))
         return report
 
     soup = BeautifulSoup(raw_html, "lxml")

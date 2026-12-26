@@ -607,13 +607,20 @@ def analyze_pdf(
         else:
             page_indices = list(range(len(doc)))
 
+        import time as _t_pdf
+        _pdf_t0 = _t_pdf.monotonic()
         for p_idx in page_indices:
+            _pdf_elapsed = _t_pdf.monotonic() - _pdf_t0
+            if _pdf_elapsed > 6.5 and slices:
+                from engine.models import make_warning
+                warnings.append(make_warning("partial", f"PDF parsing capped at {p_idx}/{len(page_indices)} pages within budget."))
+                break
             page = doc[p_idx]
-            # 1. Extract structured tables on page first (skip slow table finder on text-only court report PDFs
-            # and huge >60-page proceedings front-matter PDFs so 153-page ACL volumes finish in <3s, never 504!)
+            # 1. Extract structured tables on page first (skip slow table finder on text-only court report PDFs,
+            # huge >60-page proceedings front-matter PDFs, or after 2.8s elapsed so giant annual reports never 504!)
             is_court_pdf = bool(re.search(r"usrep|supreme|circuit|opinion|opndir|v\.", f"{eff_url} {doc_title}", re.I))
             is_huge_proc_pdf = len(doc) > 60 and bool(re.search(r"acl|proceedings|front[-_]?matter|anthology", f"{eff_url} {doc_title}", re.I))
-            if not is_court_pdf and not is_huge_proc_pdf:
+            if not is_court_pdf and not is_huge_proc_pdf and _pdf_elapsed < 2.8:
                 try:
                     tf = page.find_tables()
                     for t_idx, tbl in enumerate(tf.tables[:8]):
@@ -1285,7 +1292,7 @@ def analyze_page(
     # Query-guided section windowing for giant HTML specs (e.g. RFC 9110 4MB!):
     # NEVER blindly chop off after order >= 360; keep first 45 elements + headings + every element matching query terms!
     q_filter_toks: set[str] = set()
-    if len(all_els) > 420 and query and query.strip():
+    if len(all_els) > 900 and query and query.strip():
         q_filter_toks = {
             w.lower() for w in re.findall(r"[a-z0-9\-]{3,}", query)
             if w.lower() not in {"the", "and", "for", "that", "this", "with", "from", "what", "which", "does", "are", "was", "were", "section", "page", "http", "rfc"}
@@ -1314,11 +1321,14 @@ def analyze_page(
             cur_prov, cur_spoofed = classify_provenance(el, txt, heading=cur_heading, url=eff_url)
             continue
 
-        # On giant HTML specs, skip body elements past el_i>=45 that don't match query or active heading
+        # On giant HTML specs, skip body elements past el_i>=45 that don't match query, active heading, or core factual signals
         if q_filter_toks and el_i >= 45:
             t_low_el = txt.lower()
             h_low_el = cur_heading.lower()
-            if not any(tk in t_low_el or tk in h_low_el for tk in q_filter_toks):
+            if not any(tk in t_low_el or tk in h_low_el for tk in q_filter_toks) and not re.search(
+                r"(?:\$\s*\d|\bfree\s+tier\b|\brequests?-based\b|\bmillion\s+requests\b|\bgb-s|\bgib-s|\bvcpu|\blimit\b|\bquota\b|\bisolat\w*|\bmicrovm|\bgvisor|\bfirecracker|\bkms\b|\bencrypt\w*)",
+                f"{h_low_el} {t_low_el}",
+            ):
                 continue
 
         prov, spoofed = classify_provenance(el, txt, heading=cur_heading, url=eff_url)

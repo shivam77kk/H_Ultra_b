@@ -314,7 +314,7 @@ def _extract_svg_geometry(svg: Tag, title: str) -> Optional[ExtractedChart]:
 def extract_charts(raw_html: str, base_url: str = "", extra_json_payloads: Optional[list[tuple[str, Any]]] = None) -> list[ExtractedChart]:
     """Extract charts using priority ladder: figcaption/SVG/aria/data-* -> script JSON -> linked CSV/JSON -> geometry."""
     charts: list[ExtractedChart] = []
-    if not raw_html:
+    if not raw_html or raw_html.lstrip().startswith("<?xml"):
         return charts
     soup = BeautifulSoup(raw_html[:2_000_000], "lxml")
 

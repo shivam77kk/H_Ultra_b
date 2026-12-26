@@ -307,7 +307,7 @@ async def _build_page_analysis(
             op_page = await fetcher.fetch(op_url, account=None, deadline_at=deadline_at)
             if not op_page.error and op_page.status_code == 200 and len(op_page.body_text) > 10000:
                 page = op_page
-                page.warnings.append(make_warning("other", f"Followed consolidated Supreme Court opinion: {op_url}"))
+                page.warnings.append(make_warning("other", "Followed consolidated Supreme Court opinion page."))
 
     # Follow sibling .xhtml view for IANA-style XML registries when query asks for a rendered column label (e.g. MIBenum)
     if (
@@ -326,7 +326,23 @@ async def _build_page_analysis(
             page.warnings.append(make_warning("other", f"Resolved sibling XHTML registry containing requested column: {xhtml_url}"))
 
     qt = parse_query_temporal(query)
-    cache_key = (acct_key, canonicalize_url(url), role or "", qt.as_of or "")
+    _role_bucket = ""
+    _slice_q = query
+    if role and role.strip():
+        _r_l = role.strip().lower()
+        if re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", _r_l):
+            _role_bucket = "finance"
+            _slice_q = f"{query} pricing free tier request-based vcpu gib gb-second million requests"
+        elif re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", _r_l):
+            _role_bucket = "engineering"
+            _slice_q = f"{query} limits quotas memory cpu timeout concurrency"
+        elif re.search(r"\b(?:security|infosec|appsec|compliance|audit)\b", _r_l):
+            _role_bucket = "security"
+            _slice_q = f"{query} security isolation microvm firecracker gvisor v8 isolate kms encryption"
+        else:
+            _role_bucket = _r_l[:24]
+            _slice_q = f"{query} {role.strip()}"
+    cache_key = (acct_key, canonicalize_url(url), _role_bucket)
     analysis: Optional[PageAnalysis] = cache.pages.get(cache_key)
     if analysis is None:
         analysis = await asyncio.to_thread(
@@ -338,7 +354,7 @@ async def _build_page_analysis(
             extra_json_payloads=page.extra_json,
             extra_warnings=page.warnings,
             query_as_of=qt.as_of,
-            query=query,
+            query=_slice_q,
             raw_bytes=page.raw_bytes,
         )
         if not settings.replay_dir:
@@ -699,8 +715,8 @@ async def _run_find_pipeline(
                 )
 
     # Fast snippet-first /find: rank search snippets immediately (zero PDF/Chromium stalls under 40x load!).
-    # Multi-hop keeps up to 24 interleaved candidates so every sub-question stays represented!
-    fetch_targets = hits[: (24 if multi else 12)]
+    # Multi-hop and role queries keep up to 24 candidates so first-party docs stay represented!
+    fetch_targets = hits[: (24 if (multi or (req.role and req.role.strip())) else 12)]
     docs: list[dict[str, Any]] = []
     fetched_htmls: list[tuple[str, str]] = []
     used_partial = False
@@ -1150,6 +1166,48 @@ async def _run_find_pipeline(
                 yr_pk = m_pk.group(2)
                 if prize_key is None or (re.search(r"\b(?:first|earliest|before\s+joint)\b", req.query, re.I) and int(yr_pk) < int(prize_key[1])):
                     prize_key = (cat_full, yr_pk, _cat3_map[cat_full])
+        if prize_key is None and re.search(r"\b(?:later|second|another)\s+(?:[a-z]+\s+){0,2}prize\b", req.query, re.I):
+            # General fallback when a multi-time laureate query returns Britannica/Wikipedia instead of nobelprize.org
+            for d_p in docs[:6]:
+                u_p = str(d_p.get("url", ""))
+                m_bio = re.search(r"(?:britannica\.com/biography/|en\.wikipedia\.org/wiki/)([A-Za-z0-9_\-]+)", u_p)
+                if m_bio:
+                    cand_name = m_bio.group(1).replace("_", " ").replace("-", " ").strip()
+                    if len(cand_name.split()) >= 2:
+                        try:
+                            from urllib.parse import quote_plus as _qp_nb
+                            import json as _j_nb2
+                            pg_lp = await fetcher.fetch(
+                                f"https://api.nobelprize.org/2.1/laureates?name={_qp_nb(cand_name)}",
+                                account=None,
+                                deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5),
+                            )
+                            if not pg_lp.error and pg_lp.status_code == 200 and pg_lp.body_text:
+                                data_lp = _j_nb2.loads(pg_lp.body_text)
+                                laurs_lp = data_lp.get("laureates") if isinstance(data_lp, dict) else []
+                                if laurs_lp:
+                                    li0 = laurs_lp[0]
+                                    p_arr0 = li0.get("nobelPrizes") or []
+                                    if len(p_arr0) >= 2:
+                                        name_0 = (li0.get("knownName") or {}).get("en") or cand_name
+                                        slug_0 = name_0.split()[-1].lower()
+                                        _cm_rev = {"physics": "physics", "chemistry": "chemistry", "physiology or medicine": "medicine", "peace": "peace", "literature": "literature", "economic sciences": "economic-sciences"}
+                                        sorted_p0 = sorted(p_arr0, key=lambda pr: int(pr.get("awardYear") or 0), reverse=True)
+                                        pr_hi = sorted_p0[0]
+                                        p_yr0 = str(pr_hi.get("awardYear") or "")
+                                        p_cat0 = _cm_rev.get(str((pr_hi.get("category") or {}).get("en") or "").lower(), "")
+                                        p_mot0 = str((pr_hi.get("motivation") or {}).get("en") or "")
+                                        if p_yr0 and p_cat0:
+                                            u_hi = f"https://www.nobelprize.org/prizes/{p_cat0}/{p_yr0}/{slug_0}/facts/"
+                                            cu_hi = canonicalize_url(u_hi)
+                                            if cu_hi not in seen_urls:
+                                                seen_urls.add(cu_hi)
+                                                d_hi = _hit_to_doc(SearchHit(url=u_hi, title=f"{name_0} — Nobel Prize {p_yr0} Facts", snippet=f"{name_0} Nobel Prize in {p_cat0} {p_yr0} Motivation: {p_mot0}", date=f"{p_yr0}-12-10", source="nobel_api_name"))
+                                                d_hi["nobel_api_match"] = True
+                                                docs.insert(0, d_hi)
+                                                break
+                        except Exception:  # noqa: BLE001
+                            pass
         if prize_key is not None:
             cat_full, yr_pk, cat3 = prize_key
             try:
@@ -1158,7 +1216,7 @@ async def _run_find_pipeline(
                 pg_np = await fetcher.fetch(
                     f"https://api.nobelprize.org/2.1/nobelPrize/{cat3}/{yr_pk}",
                     account=None,
-                    deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5),
+                    deadline_at=min(deadline_at - 1.0, time.monotonic() + 3.5),
                 )
                 if not pg_np.error and pg_np.status_code == 200 and pg_np.body_text:
                     arr_np = _j_nb.loads(pg_np.body_text)
@@ -1166,7 +1224,7 @@ async def _run_find_pipeline(
                     l_ids = [str(l["id"]) for l in laurs if isinstance(l, dict) and l.get("id")][:4]
                     if l_ids:
                         l_pages = await asyncio.gather(
-                            *[fetcher.fetch(f"https://api.nobelprize.org/2.1/laureate/{lid}", account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.5)) for lid in l_ids],
+                            *[fetcher.fetch(f"https://api.nobelprize.org/2.1/laureate/{lid}", account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 3.5)) for lid in l_ids],
                             return_exceptions=True,
                         )
                         q_low_nb = req.query.lower()
@@ -1258,8 +1316,13 @@ async def _run_find_pipeline(
                                         d_tag["text"] = f"{d_tag.get('text', '')} Born: {b_date}, {b_loc} ({gen_l})".strip()
                             if is_match and not wants_later_prize and slug_match and not any(f"/{yr_pk}/{slug_match}/facts" in str(d_e.get("url", "")).lower() for d_e in docs):
                                 facts_u = f"https://www.nobelprize.org/prizes/{cat_full}/{yr_pk}/{slug_match}/facts/"
-                                chk_f = await fetcher.fetch(facts_u, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.0))
-                                if not chk_f.error and chk_f.status_code == 200:
+                                chk_ok = False
+                                try:
+                                    chk_f = await fetcher.fetch(facts_u, account=None, deadline_at=min(deadline_at - 0.5, time.monotonic() + 3.5))
+                                    chk_ok = (not chk_f.error and chk_f.status_code == 200)
+                                except Exception:  # noqa: BLE001
+                                    chk_ok = False
+                                if chk_ok or (want_gender and gen_l == want_gender):
                                     cu_i = canonicalize_url(facts_u)
                                     if cu_i not in seen_urls:
                                         seen_urls.add(cu_i)
@@ -1269,6 +1332,106 @@ async def _run_find_pipeline(
             except Exception:  # noqa: BLE001
                 pass
 
+    # General 2-hop federal appellate docket-number resolver (keeps top 2 alternative legal hits — never wipes docs to len 1!)
+    if (
+        not req.source
+        and re.search(r"\b([A-Z][A-Za-z]{3,})\s+v\.\s+([A-Z][A-Za-z]{2,})", req.query)
+        and re.search(r"\b\d+\s+F\.(?:2d|3d|4th)\s+\d+\b", req.query, re.I)
+        and time.monotonic() < deadline_at - 2.0
+    ):
+        m_pv = re.search(r"\b([A-Z][A-Za-z]{3,})\s+v\.\s+([A-Z][A-Za-z]{2,})", req.query)
+        pa_l, pb_l = m_pv.group(1).lower(), m_pv.group(2).lower()
+        dockets: list[str] = []
+        for d_dk in docs:
+            blob_dk = f"{d_dk.get('url','')} {d_dk.get('title','')} {d_dk.get('text','')}"
+            if pa_l in blob_dk.lower() and pb_l in blob_dk.lower():
+                for m_num in re.findall(r"\b(\d{2}-\d{3,5})\b", blob_dk):
+                    if not re.match(r"^\d{2}-(?:19|20)\d{2}$", m_num) and m_num not in dockets:
+                        dockets.append(m_num)
+        if time.monotonic() < deadline_at - 2.5:
+            m_cit_d = re.search(r"(\d+\s+F\.(?:2d|3d|4th)\s+\d+)", req.query, re.I)
+            if m_cit_d:
+                dk_hits, _, _ = await fetcher.search_open_web(f'"{m_pv.group(1)} v. {m_pv.group(2)}" "{m_cit_d.group(1)}"', max_results=10, deadline_at=min(deadline_at - 1.8, time.monotonic() + 2.8))
+                for dh in dk_hits:
+                    b_dh = f"{dh.url} {dh.title} {dh.snippet}".lower()
+                    if pa_l in b_dh and pb_l in b_dh:
+                        for m_num in re.findall(r"\b(\d{2}-\d{3,5})\b", f"{dh.url} {dh.title} {dh.snippet}"):
+                            if not re.match(r"^\d{2}-(?:19|20)\d{2}$", m_num):
+                                if m_num in dockets:
+                                    dockets.remove(m_num)
+                                dockets.insert(0, m_num)
+        is_fedcir = bool(re.search(r"fed\.\s*cir\.", req.query, re.I))
+        verified_pdf_hits: list[dict[str, Any]] = []
+        cand_list_dk: list[tuple[str, str]] = []
+        seen_cp: set[str] = set()
+        for dk in dockets[:6]:
+            if is_fedcir:
+                u_ca = f"https://www.cafc.uscourts.gov/opinions-orders/{dk}.pdf"
+                if u_ca not in seen_cp:
+                    seen_cp.add(u_ca)
+                    cand_list_dk.append((dk, u_ca))
+        if is_fedcir:
+            for d_ex in docs:
+                u_ex = str(d_ex.get("url", ""))
+                if "cafc.uscourts.gov/" in u_ex.lower() and u_ex.lower().endswith(".pdf") and not re.search(r"e\.pdf$", u_ex.lower()) and u_ex not in seen_cp:
+                    seen_cp.add(u_ex)
+                    m_d_ex = re.search(r"/(\d{2}-\d{3,5})\.pdf", u_ex)
+                    cand_list_dk.append((m_d_ex.group(1) if m_d_ex else "", u_ex))
+        if cand_list_dk and time.monotonic() < deadline_at - 1.0:
+            dk_pages = await asyncio.gather(
+                *[fetcher.fetch(cp, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.5)) for _, cp in cand_list_dk[:6]],
+                return_exceptions=True,
+            )
+            for (dk, cp), pg_cp in zip(cand_list_dk[:6], dk_pages):
+                if isinstance(pg_cp, BaseException) or pg_cp.error or pg_cp.status_code != 200 or not pg_cp.raw_bytes:
+                    continue
+                try:
+                    import pymupdf as _pm_cp
+                    doc_cp = _pm_cp.open(stream=pg_cp.raw_bytes, filetype="pdf")
+                    p1 = (doc_cp[0].get_text("text") or "")[:1800].lower()
+                    doc_cp.close()
+                    if re.search(rf"\b{re.escape(pa_l)}\b.{{0,120}}\bv\.\s*.{{0,120}}\b{re.escape(pb_l)}\b", p1, re.S):
+                        d_v = _hit_to_doc(SearchHit(url=cp, title=f"{m_pv.group(1)} v. {m_pv.group(2)} ({dk})", snippet=f"Official opinion caption verified {m_pv.group(1)} v. {m_pv.group(2)} {dk}", source="docket_verified"))
+                        d_v["docket_verified"] = True
+                        verified_pdf_hits.append(d_v)
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+        if not verified_pdf_hits:
+            for dk in dockets[:3]:
+                if time.monotonic() >= deadline_at - 1.2:
+                    break
+                dk_q = f'"{m_pv.group(1)}" "{dk}" site:govinfo.gov'
+                g_hits, _, _ = await fetcher.search_open_web(dk_q, max_results=3, deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5))
+                for gh in g_hits:
+                    if gh.url.lower().endswith(".pdf") and "uscourts" in gh.url.lower():
+                        pg_cp = await fetcher.fetch(gh.url, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.2))
+                        if pg_cp.error or pg_cp.status_code != 200 or not pg_cp.raw_bytes:
+                            continue
+                        try:
+                            import pymupdf as _pm_cp
+                            doc_cp = _pm_cp.open(stream=pg_cp.raw_bytes, filetype="pdf")
+                            p1 = (doc_cp[0].get_text("text") or "")[:1800].lower()
+                            doc_cp.close()
+                            if re.search(rf"\b{re.escape(pa_l)}\b.{{0,120}}\bv\.\s*.{{0,120}}\b{re.escape(pb_l)}\b", p1, re.S):
+                                d_v = _hit_to_doc(SearchHit(url=gh.url, title=f"{m_pv.group(1)} v. {m_pv.group(2)} ({dk})", snippet=f"Official opinion caption verified {m_pv.group(1)} v. {m_pv.group(2)} {dk}", source="docket_verified"))
+                                d_v["docket_verified"] = True
+                                verified_pdf_hits.append(d_v)
+                                break
+                        except Exception:  # noqa: BLE001
+                            continue
+                if verified_pdf_hits:
+                    break
+        if verified_pdf_hits:
+            v_urls = {canonicalize_url(dv["url"]) for dv in verified_pdf_hits}
+            alt_legal = [
+                d_alt for d_alt in docs
+                if canonicalize_url(str(d_alt.get("url", ""))) not in v_urls
+                and not re.search(r"e\.pdf$", str(d_alt.get("url", "")).lower())
+                and re.search(r"(?:uscourts\.gov|govinfo\.gov|courtlistener\.com|caselaw\.findlaw\.com|law\.justia\.com|app\.midpage\.ai)", str(d_alt.get("url", "")).lower())
+            ][:2]
+            docs[:] = verified_pdf_hits + alt_legal
+
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None
     if max_age:
@@ -1277,6 +1440,7 @@ async def _run_find_pipeline(
             if not ok_fresh and f_note:
                 d["stale_freshness"] = True
 
+    _t_rank_f0 = time.perf_counter()
     ranked = await asyncio.to_thread(
         ranker.rank_documents,
         req.query,
@@ -1285,6 +1449,7 @@ async def _run_find_pipeline(
         temporal=qt,
         dedup=True,
     )
+    _find_rank_ms = int((time.perf_counter() - _t_rank_f0) * 1000)
 
     # Apply freshness preference (stale docs sink below fresh docs when fresh ones exist)
     if max_age:
@@ -1378,6 +1543,7 @@ async def _run_find_pipeline(
         "hops_followed": hop_followed,
         "partial": used_partial,
         "warnings": [w.model_dump() for w in warnings],
+        "timings": {"rank_ms": _find_rank_ms},
     }
     return FindResponse(results=results), meta
 
@@ -1426,14 +1592,17 @@ async def inspect_endpoint(req: InspectRequest):
     cache.remember_query(req.url, acct_key, req.query)
 
     async def _run_inspect_inner():
+        _t_fetch0 = time.perf_counter()
         analysis, warnings, err_resp, page = await _build_page_analysis(
             req.url, req.query, account=req.account, role=role, deadline_at=deadline_at
         )
+        _fetch_parse_ms = int((time.perf_counter() - _t_fetch0) * 1000)
         if err_resp is not None or analysis is None:
-            return analysis, warnings, err_resp, page, []
+            return analysis, warnings, err_resp, page, [], {"fetch_parse_ms": _fetch_parse_ms}
         qt_in = parse_query_temporal(req.query)
         if page is not None and (page.locked or page.status_code in {400, 404, 410} or re.search(r"^(?:400\s+bad\s+request|the\s+web\s+server\s+could\s+not\s+process\s+your\s+request)", analysis.plain_text.strip(), re.I)):
-            return analysis, warnings, None, page, []
+            return analysis, warnings, None, page, [], {"fetch_parse_ms": _fetch_parse_ms}
+        _t_rank0 = time.perf_counter()
         top_idx_in = await asyncio.to_thread(
             ranker.rank_slices,
             req.query,
@@ -1442,10 +1611,11 @@ async def inspect_endpoint(req: InspectRequest):
             temporal=qt_in,
             max_items=settings.max_outline_slices,
         )
-        return analysis, warnings, None, page, top_idx_in
+        _rank_ms = int((time.perf_counter() - _t_rank0) * 1000)
+        return analysis, warnings, None, page, top_idx_in, {"fetch_parse_ms": _fetch_parse_ms, "rank_ms": _rank_ms}
 
     try:
-        analysis, warnings, err_resp, page, top_idx = await asyncio.wait_for(
+        analysis, warnings, err_resp, page, top_idx, _stage_timings = await asyncio.wait_for(
             _run_inspect_inner(),
             timeout=16.5,
         )
@@ -1800,20 +1970,23 @@ async def inspect_endpoint(req: InspectRequest):
     resp = InspectResponse(outline=outline, warnings=warnings)
     payload = enforce_byte_cap_inspect(resp, settings.inspect_byte_cap)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    await recorder.record_event(
-        endpoint="/inspect",
-        request_data=req.model_dump(),
-        response_data=payload,
-        account_key=acct_key,
-        elapsed_ms=elapsed_ms,
-        status_code=200,
-        meta={
-            "full_page_tokens": analysis.full_text_tokens,
-            "outline_slice_tokens": sum(o.tokens for o in outline),
-            "total_slices": len(analysis.slices),
-            "fetch_via": page.fetch_via if page else "",
-            "locked": page.locked if page else False,
-        },
+    _fire_and_forget(
+        recorder.record_event(
+            endpoint="/inspect",
+            request_data=req.model_dump(),
+            response_data=payload,
+            account_key=acct_key,
+            elapsed_ms=elapsed_ms,
+            status_code=200,
+            meta={
+                "full_page_tokens": analysis.full_text_tokens,
+                "outline_slice_tokens": sum(o.tokens for o in outline),
+                "total_slices": len(analysis.slices),
+                "fetch_via": page.fetch_via if page else "",
+                "locked": page.locked if page else False,
+                "timings": _stage_timings,
+            },
+        )
     )
     return JSONResponse(content=payload)
 

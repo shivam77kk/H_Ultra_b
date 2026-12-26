@@ -16,7 +16,7 @@ from engine.models import Account
 T = TypeVar("T")
 
 _TRACKING_PARAMS = frozenset(
-    {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid", "mc_cid", "mc_eid"}
+    {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid", "mc_cid", "mc_eid", "shortfooter", "ref"}
 )
 
 
@@ -148,20 +148,24 @@ class EngineCache:
     async def singleflight(self, key: Any, factory: Callable[[], Awaitable[T]]) -> T:
         async with self._inflight_lock:
             existing = self._inflight.get(key)
-            if existing is None:
+            if existing is None or existing.done():
                 task: asyncio.Task[T] = asyncio.create_task(factory())  # type: ignore[arg-type]
                 self._inflight[key] = task
-                owner = True
+
+                def _cleanup(t: asyncio.Task[Any]) -> None:
+                    # Retrieve exception to silence "Task exception was never retrieved"
+                    if not t.cancelled():
+                        try:
+                            t.exception()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if self._inflight.get(key) is t:
+                        self._inflight.pop(key, None)
+
+                task.add_done_callback(_cleanup)
             else:
                 task = existing  # type: ignore[assignment]
-                owner = False
-        try:
-            return await asyncio.shield(task) if not owner else await task
-        finally:
-            if owner:
-                async with self._inflight_lock:
-                    if self._inflight.get(key) is task:
-                        self._inflight.pop(key, None)
+        return await asyncio.shield(task)
 
     def clear(self) -> None:
         self.accounts.clear()

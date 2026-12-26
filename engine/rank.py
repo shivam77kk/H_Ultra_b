@@ -264,11 +264,13 @@ class HybridRanker:
                 return True
             if "/ussc_pro_" in u:
                 return True
-            if re.search(r"(?:[-_]errata[-_/]|/erratum)", u) and re.search(r"\b(?:\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+|majority\s+opinion|v\.\s+[a-z])\b", q_low_d):
+            if re.search(r"(?:[-_]errata[-_/]|/erratum|/opinions-orders/\d{2}-\d{3,5}e\.pdf$)", u) and re.search(r"\b(?:\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+|majority\s+opinion|v\.\s+[a-z])\b", q_low_d):
+                return True
+            if re.search(r"\.preview\.developers\.", u):
                 return True
             if is_10k_q and (
                 re.search(r"(?:10[-_]?q|/quarterly(?:/|$|\?)|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings|-index\.html?|-index-headers\.html)", u)
-                or re.search(r"\b(?:form\s+10[- ]?q|\b10[- ]?q\b|quarterly\s+report|unaudited|quarter\s+ended|three\s+months\s+ended|nine\s+months\s+ended)\b", t)
+                or re.search(r"\b(?:form\s+10[- ]?q|\b10[- ]?q\b|quarterly\s+report|unaudited|quarter\s+ended|three\s+months\s+ended|nine\s+months\s+ended|consolidated\s+condensed\s+balance)\b", t)
             ):
                 return True
             # On December 31 annual report queries, filter out Mar/Jun/Sep interim 10-Q HTML filings (e.g. ibm-20230930.htm)!
@@ -664,16 +666,22 @@ class HybridRanker:
                     src_adj += 0.85
                 if re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", r_low_b):
                     if "/pricing" in url_l:
-                        src_adj += 0.90
+                        src_adj += 1.50
+                    if re.search(r"(?:/why-google/|/whats-new/|/blogs?/)", url_l):
+                        src_adj -= 3.50
                     if re.search(r"^https?://(?:docs\.|developers\.|aws\.amazon\.com/|cloud\.google\.com/|azure\.microsoft\.com/|www\.cloudflare\.com/)", url_l):
                         src_adj += 0.70
-                    if re.search(r"(?:calculator|costgoat|vantage\.sh|nops\.io|holori|pump\.co)", url_l):
-                        src_adj -= 0.75
+                    if re.search(r"(?:calculator|costgoat|vantage\.sh|nops\.io|holori|pump\.co|leanopstech|redsharkdigital)", url_l):
+                        src_adj -= 1.40
                 if re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", r_low_b):
                     if re.search(r"/(?:limits|quotas|configuring)(?:/|$|\?|\.)", url_l):
                         src_adj += 1.10
                     if "/pricing" in url_l:
                         src_adj -= 1.25
+                    if "/jobs/" in url_l and "jobs" not in q_low_d:
+                        src_adj -= 4.00
+                    if "serverless.com/guides/" in url_l and any("docs." in str(d0.get("url", "")).lower() for d0 in docs):
+                        src_adj -= 2.20
                 if re.search(r"(?:^https?://(?:docs|developers)\.)", url_l) and ".cn/" not in url_l:
                     src_adj += 0.55
                 if re.search(r"\.amazonaws\.cn/|\.cn/", url_l):
@@ -685,8 +693,8 @@ class HybridRanker:
                         src_adj -= 1.60
                     if re.search(r"(?:configuration-envvars-encryption|security-model|securing/security)", url_l):
                         src_adj += 1.60
-                    if re.search(r"(?:/docs/security/overview/whitepaper|/security-compliance\.html)", url_l):
-                        src_adj -= 1.40
+                    if re.search(r"(?:/docs/security/overview/whitepaper|/security-compliance\.html|lambdaprivacy\.org)", url_l):
+                        src_adj -= 2.50
                 if re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", r_low_b):
                     if re.search(r"(?:managed-instances|snapstart|provisioned-concurrency)", url_l) and not re.search(r"(?:managed\s+instances|snapstart|provisioned)", q_low_d):
                         src_adj -= 1.60
@@ -844,9 +852,9 @@ class HybridRanker:
                     src_adj -= 2.80
                 # Grounded Nobel API match bonus (injected by server.py official api.nobelprize.org/2.1 lookup)
                 if d.get("nobel_api_match") is True:
-                    src_adj += 12.00
+                    src_adj += 14.00
                 elif d.get("nobel_api_match") is False:
-                    src_adj -= 8.00
+                    src_adj -= 14.00
                 # H-MH-12: "first Nobel Peace Prize ... before joint" -> pick earliest matching /prizes/<cat>/<YYYY>/!
                 m_py = re.search(r"/prizes/([^/]+)/(\d{4})/", url_l)
                 if m_py and re.search(r"\b(?:first|earliest|before\s+joint)\b", q_low_d):
@@ -973,6 +981,18 @@ class HybridRanker:
                             src_adj += 0.38
                         elif abs(f_yr - target_fy) >= 2:
                             src_adj -= 0.35
+                    # Prefer latest same-year period-end HTML (e.g. intc-20221231.htm FY10-K over intc-20221001.htm Q3 10-Q!)
+                    m_same_fy = re.search(rf"-({target_fy})(\d{{4}})\.htm", url_l)
+                    if m_same_fy:
+                        mmdd_vals = [
+                            int(m2.group(1))
+                            for d0 in docs
+                            for m2 in re.finditer(rf"-{target_fy}(\d{{4}})\.htm", str(d0.get("url", "")).lower())
+                        ]
+                        if mmdd_vals and int(m_same_fy.group(1)) < max(mmdd_vals):
+                            src_adj -= 2.40
+                        elif mmdd_vals and int(m_same_fy.group(1)) == max(mmdd_vals):
+                            src_adj += 0.85
                 elif target_fy:
                     m_fy = re.search(r"20(\d{2})\d{4}\.htm", url_l)
                     if m_fy and int(f"20{m_fy.group(1)}") != target_fy:
@@ -1154,35 +1174,50 @@ class HybridRanker:
                 if re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", r_low_sl):
                     if re.search(r"(?:will\s+not\s+bill|^[1-9]\s+[a-z]|monthly\s+compute\s+charges|monthly\s+requests:\s*\d|1,000,000\s*×|provisioned\s+concurrency|gib-second\s+unit)", c_low_nav):
                         base -= 3.80
-                    if re.search(r"\b(?:sqlite\s+storage|durable\s+objects|workers\s+kv|keys?\s+written|ambient\s+sidecar|sidecar|\bgpu\b|containers?|ephemeral\s+disk|http\s+response\s+stream|browser\s+rendering|unlimited\s+requests)\b", f"{sl.title} {c_low_nav}".lower()) and not re.search(r"\b(?:sqlite|durable\s+objects|\bkv\b|sidecar|gpu|container|ephemeral\s+disk|response\s+stream)\b", q_low):
+                    if re.search(r"\b(?:sqlite\s+storage|durable\s+objects|workers\s+kv|keys?\s+written|ambient\s+sidecar|sidecar|\bgpu\b|containers?|ephemeral\s+(?:disk|storage)|http\s+response\s+stream|browser\s+rendering|unlimited\s+requests|snapstart|tenant\s+isolation|provisioned\s+(?:mode|concurrency)|event\s+source\s+mapping|lambda\s+managed\s+instances|lambda@edge|lambda\s+microvms?|lambda\s+web\s+functions|durable\s+functions)\b", f"{sl.title} {c_low_nav}".lower()) and not re.search(r"\b(?:sqlite|durable\s+objects|\bkv\b|sidecar|gpu|container|ephemeral|response\s+stream|snapstart|tenant\s+isolation|provisioned|event\s+source|managed\s+instances|edge|microvms?|web\s+functions|durable\s+functions)\b", q_low):
                         base -= 15.00
+                    if re.search(r"\bexample\s+[2-9]\b", sl.title.lower()) and "example" not in q_low:
+                        base -= 5.00
                     if sl.kind == "table" and "subscription" in c_low_nav and "$5" in c_low_nav and "requests" in c_low_nav:
                         base += 5.50
                     if sl.kind == "table" and re.search(r"^table:\s*example\s+[2-9]\b", c_low_nav):
                         base -= 3.20
-                    if re.search(r"\beurope-west1\b", c_low_nav) and "europe-west1" not in q_low:
+                    if re.search(r"\beurope-west1\b", c_low_nav) and "europe-west1" not in q_low and ("example" in sl.title.lower() or "assume that" in c_low_nav):
                         base -= 2.80
                     if sl.kind == "table" and re.search(r"^table:\s*(?:jobs|worker\s+pools)\b", c_low_nav) and not re.search(r"\b(?:jobs?|worker\s+pools?)\b", q_low):
                         base -= 6.50
+                    _dim_hits = (
+                        int(bool(re.search(r"\brequests?\b", c_low_nav)))
+                        + int(bool(re.search(r"\b(?:gb-s(?:econd)?|gib-s(?:econd)?|vcpu-s(?:econd)?|cpu\s+time)\b", c_low_nav)))
+                        + int(bool(re.search(r"\bfree\s+tier\b|\bincluded\s+requests\b", c_low_nav)))
+                    )
+                    if _dim_hits >= 3:
+                        base += 5.50
+                    elif _dim_hits == 2:
+                        base += 2.20
                     if re.search(r"free\s+tier\s*\(based\s+on\s+us-central1", c_low_nav):
-                        base += 8.00
+                        base += 6.00
                     if re.search(r"\b(?:tier\s+1|free\s+tier|2\s+million\s+requests|per\s+vcpu-second|per\s+gib-second)\b", c_low_nav):
                         base += 3.80
                     if sl.kind == "table" and re.search(r"\|.*(?:free|paid|requests|\$\s*\d)", c_low_nav):
                         base += 2.20
                     if re.search(r"(?:\$\s*[\d.]+\s*(?:per|/|million|1m|gb|gib|vcpu|hour|second|month|request)|\bfree\s+(?:tier|requests|allocation)\b|\b\d[\d,]*\s*(?:gb-second|gib-second|vcpu-second)\b)", c_low_nav):
                         base += 2.20
-                    if re.search(r"(?:\bminimum\b|\bbase\s+fee\b|\bincluded\s+requests\b|\bfree\s+tier\s+provides\b|\bmillion\s+(?:free\s+)?requests\b|\b2\s+million\b|\b1\s+million\b|\brequest-based\b|\bus-central1\b|\btier\s+1\b|\bper\s+month\b.{0,24}\$\s*\d|\bpaid\s+plan\b.{0,40}\$\s*\d|\bsubscription\b.{0,12}\$\s*\d)", c_low_nav):
+                    if re.search(r"(?:\bminimum\b|\bbase\s+fee\b|\bincluded\s+requests\b|\bfree\s+tier\s+provides\b|\bmillion\s+(?:free\s+)?requests\b|\b2\s+million\b|\b1\s+million\b|\brequests?-based\b|\bus-central1\b|\btier\s+1\b|\bper\s+month\b.{0,24}\$\s*\d|\bpaid\s+plan\b.{0,40}\$\s*\d|\bsubscription\b.{0,12}\$\s*\d)", c_low_nav):
                         base += 3.20
-                    if re.search(r"\brequest-based\b", f"{sl.title} {c_low_nav}".lower()) and "free tier" in c_low_nav:
-                        base += 2.60
+                    if re.search(r"\brequests?-based\b", f"{sl.title} {c_low_nav}".lower()) and "free tier" in c_low_nav:
+                        base += 10.00
                     if re.search(r"\binstance-based\s+billing\b", f"{sl.title} {c_low_nav}".lower()) and "instance-based" not in q_low:
-                        base -= 2.80
+                        base -= 7.50
                     if re.search(r"^table:\s*(?:workers|pricing)\b", c_low_nav):
                         base += 1.60
                 elif re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", r_low_sl):
                     if re.search(r"\b(?:to\s+plan\s+service\s+capacity|this\s+page\s+describes)\b", c_low_nav):
                         base -= 1.20
+                    if re.search(r"\b(?:cron\s+triggers?|queue\s+consumers?|alarm\s+handlers?|wall\s+time\s+limits?\s+by\s+invocation)\b", f"{sl.title} {c_low_nav}".lower()) and not re.search(r"\b(?:cron|queue|alarm|wall\s+time)\b", q_low):
+                        base -= 5.00
+                    if re.search(r"^\[?official\]?\s*table:\s*(?:cpu\s+time|memory|limits)\b|account\s+plan\s+limits|function\s+configuration", sl.title.lower()):
+                        base += 4.50
                     if re.search(r"\b\d[\d,]*\s*(?:ms|seconds?|minutes?|mb|gb|gib|mib|requests?|concurrent|instances?|vcpu|cpu|bytes?)\b", c_low_nav):
                         base += 2.00
                         if re.search(r"\b(?:concurren\w*|timeout|memory|payload|execution|invocation|cpu|instance)\b", c_low_nav):
@@ -1191,7 +1226,7 @@ class HybridRanker:
                         base += 3.20
                     if re.search(r"(?:\bmaximum\b|\bmax\b).{0,35}\bmemory\b|\bfunction\s+memory\b|\bmemory\s+allocation\b|\b8\s*vcpu\b.{0,40}\b32\s*gib\b|\bvcpu\b.{0,40}\bgib\b|\bgib\b.{0,40}\bvcpu\b", c_low_nav):
                         base += 3.20
-                    if re.search(r"\b(?:15\s+minutes|900\s+seconds|10,240\s*mb|6\s*mb|1,000\s+concurrent)\b", c_low_nav):
+                    if re.search(r"\b(?:15\s+minutes|900\s+seconds|10,240\s*mb|6\s*mb|1,000\s+concurrent)\b", c_low_nav) and not re.search(r"\b(?:cron\s+triggers?|queue\s+consumers?|alarm\s+handlers?)\b", f"{sl.title} {c_low_nav}".lower()):
                         base += 3.50
                     if re.search(r"self-managed\s+s3\s+code\s+storage", c_low_nav):
                         base -= 3.00
@@ -1200,8 +1235,8 @@ class HybridRanker:
                         base -= 3.00
                     if re.search(r"\b(?:isolation|isolate[sd]?|sandbox\w*|microvm|gvisor|firecracker|iam|vpc|encryption|tls|kms|multi-?tenant|boundary|least\s+privilege)\b", f"{sl.title} {c_low_nav}".lower()):
                         base += 1.60
-                    if re.search(r"\b(?:v8\s+isolates?|microvms?|sandbox2|customer[- ]managed\s+key|\bkms\b|zero-day|linux\s+namespaces|seccomp|encrypt\w*\s+environment\s+variables?)\b", c_low_nav):
-                        base += 3.50
+                    if re.search(r"\b(?:v8\s+isolates?|microvms?|firecracker|sandbox2|customer[- ]managed\s+key|\bkms\b|zero-day|linux\s+namespaces|seccomp|encrypt\w*\s+environment\s+variables?)\b", c_low_nav):
+                        base += 6.00
                     if re.search(r"\b(?:second\s+generation|hardware-backed\s+layer|patch\s+gap|v8\s+bugs)\b", f"{sl.title} {c_low_nav}".lower()):
                         base += 3.80
                     if re.search(r"\b(?:cordons?)\b", c_low_nav) and "cordon" not in q_low and "patch gap" not in c_low_nav:
