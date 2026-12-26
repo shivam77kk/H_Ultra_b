@@ -1069,6 +1069,13 @@ class HybridRanker:
             )
             if is_first_party_doc:
                 src_adj += 2.60 if (role and role.strip()) else 0.28
+                if role and re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", role, re.I):
+                    if re.search(r"(?:limits|quotas)", url_l):
+                        src_adj += 2.20
+                    elif re.search(r"configuration-memory", url_l) and any(
+                        re.search(r"(?:limits|quotas)", str(d0.get("url", "")).lower()) for d0 in docs
+                    ):
+                        src_adj -= 1.80
             elif role and role.strip() and is_vendor_blog:
                 if any(
                     not re.search(r"(?:/blogs?/|://blog\.)", str(d0.get("url", "")).lower())

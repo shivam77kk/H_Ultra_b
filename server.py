@@ -1072,6 +1072,40 @@ async def _run_find_pipeline(
         except Exception:  # noqa: BLE001
             pass
 
+    # General ACL Anthology proceedings next-edition probe: on "most recent" queries, when search backends drop
+    # the newest year's front matter (e.g. returning 2025/2024 instead of 2026), verify (max_yr + 1) up to current year!
+    if qt.wants_latest and not qt.wants_prior_edition and not req.source and time.monotonic() < deadline_at - 1.5:
+        _acl_matches: list[tuple[int, str]] = []
+        for _d_acl in docs:
+            _m_acl = re.match(r"^https?://aclanthology\.org/(\d{4})\.([a-z0-9\-]+)\.0\.pdf$", str(_d_acl.get("url", "")), re.I)
+            if _m_acl:
+                _acl_matches.append((int(_m_acl.group(1)), _m_acl.group(2).lower()))
+        if _acl_matches:
+            from datetime import date as _acl_date
+            _cur_yr_acl = _acl_date.today().year
+            _max_yr_acl, _venue_acl = max(_acl_matches, key=lambda x: x[0])
+            if _max_yr_acl < _cur_yr_acl:
+                _cand_acl = f"https://aclanthology.org/{_max_yr_acl + 1}.{_venue_acl}.0.pdf"
+                _cu_acl = canonicalize_url(_cand_acl)
+                if _cu_acl not in seen_urls:
+                    try:
+                        _pg_acl = await fetcher.fetch(_cand_acl, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 3.0))
+                        if not _pg_acl.error and _pg_acl.status_code == 200 and (_pg_acl.raw_bytes or _pg_acl.body_text):
+                            seen_urls.add(_cu_acl)
+                            _d_acl_new = _hit_to_doc(
+                                SearchHit(
+                                    url=_cand_acl,
+                                    title=f"Proceedings {_max_yr_acl + 1} {_venue_acl} front matter",
+                                    snippet=f"Most recent {_max_yr_acl + 1} {_venue_acl} main conference proceedings front matter",
+                                    date=None,
+                                    source="aclanthology_latest",
+                                )
+                            )
+                            _d_acl_new["exact_release_match"] = True
+                            docs.insert(0, _d_acl_new)
+                    except Exception:  # noqa: BLE001
+                        pass
+
     # General multi-hop proper-name bio grounding: if query decomposition names "<First [M.] Last> birth/born",
     # verify https://en.wikipedia.org/wiki/<First_Last> so namesake bio queries never land on the wrong scientist!
     if multi and sub_qs and not req.source and time.monotonic() < deadline_at - 1.8:
@@ -1405,6 +1439,15 @@ async def _run_find_pipeline(
         prize_key: Optional[tuple[str, str, str]] = None
         best_pk_score: tuple[int, int] = (-1, 0)
         wants_earliest_pk = bool(re.search(r"\b(?:first|earliest|before\s+joint)\b", req.query, re.I))
+        wants_person_pk = bool(
+            re.search(r"\b(?:born|birth|founder|person|scientist)\b", req.query, re.I)
+            and not re.search(r"\b(?:organization|committee\s+itself|itself)\b", req.query, re.I)
+        )
+        m_inaug = re.search(r"\bfirst\s+nobel\s+(physics|chemistry|medicine|peace|literature)\s+prize\b", req.query, re.I)
+        if m_inaug and wants_person_pk:
+            _cat_in = m_inaug.group(1).lower()
+            prize_key = (_cat_in, "1901", _cat3_map[_cat_in])
+            best_pk_score = (99, -1901)
         for d_nb in docs[:10]:
             m_pk = re.search(r"nobelprize\.org/prizes/([a-z\-]+)/(\d{4})/", str(d_nb.get("url", "")).lower())
             if m_pk and m_pk.group(1) in _cat3_map:
@@ -1496,6 +1539,13 @@ async def _run_find_pipeline(
                             if not isinstance(obj_l, list) or not obj_l:
                                 continue
                             li = obj_l[0]
+                            if (
+                                re.search(r"\b(?:born|birth|founder|person|scientist)\b", q_low_nb)
+                                and not re.search(r"\b(?:organization|committee\s+itself|itself)\b", q_low_nb)
+                                and li.get("orgName")
+                                and not li.get("knownName")
+                            ):
+                                continue
                             name_l = (li.get("knownName") or li.get("orgName") or {}).get("en") or ""
                             gen_l = str(li.get("gender") or "").lower()
                             b_obj = li.get("birth") or li.get("founded") or {}
