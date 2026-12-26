@@ -421,8 +421,20 @@ class HybridRanker:
             if re.search(r"\b(?:lts\s+series|release\s+notes|initial\s+stable|minor\s+series|first\s+stable|x\.y\.0)\b", q_low_d):
                 if re.search(r"(?:/doc/devel/release|/downloads/releases|/releaselog/|/chronology|/download/(?:\?|$)|docs\.djangoproject\.com/en/\d)", url_l):
                     src_adj += 0.72
+                # Penalize specific patch/preview release announcements when asking for initial X.Y.0 / series!
+                if re.search(r"(?:[_\-]\d+[_\-][1-9]\d*(?:\.html|-released)|preview\d*|rc\d*|alpha\d*|beta\d*)", url_l):
+                    src_adj -= 0.70
                 if re.search(r"(?:versionlog\.com|devnewsletter\.com|mungomash\.com|releaserun\.com|cloud\.google\.com/appengine)", url_l):
                     src_adj -= 0.65
+            # Biography / birth-year queries: prefer actual person pages with birth dates over monument/overview pages!
+            if re.search(r"\b(?:biography|birth\s+year|date\s+of\s+birth|when\s+was\s+.{2,40}\s+born)\b", q_low_d):
+                has_bio_date = bool(re.search(r"(?:\bborn\b.{0,30}\b1[789]\d{2}\b|\b1[789]\d{2}\b\s*[–\-]\s*[^)\n]{0,24}\b(?:1[89]|20)\d{2}\b)", t_low))
+                if has_bio_date:
+                    src_adj += 0.62
+                else:
+                    src_adj -= 0.45
+                if re.search(r"(?:/person/|/biographical/|/facts/?$|/inductees/)", url_l):
+                    src_adj += 0.40
             if re.search(r"/pep-\d+(?:/|$|\?)", url_l) and "github.io" not in url_l and "readthedocs" not in url_l and "pythondiscord" not in url_l:
                 src_adj += 0.55
             elif "pythondiscord" in url_l:
@@ -685,6 +697,10 @@ class HybridRanker:
                     base += 0.45
             if "fraction" in q_low and "freshness" in q_low and re.search(r"\b(?:10\s*percent|10%|typical\s+setting)\b", sl.content, re.I):
                 base += 0.55
+            # Biography / birth-year slice booster: pin "Born: 8 May 1828" / "(1828–1910)" lead slice to outline[0]!
+            if re.search(r"\b(?:birth|born|date\s+of\s+birth|award\s+year)\b", q_low):
+                if re.search(r"(?:\bborn\s*[:\-]?\s*(?:\d{1,2}\s+)?[a-z]+\s+\d{1,2}?,?\s*1[789]\d{2}\b|\b1[789]\d{2}\b\s*[–\-]\s*[^)\n]{0,24}\b(?:1[89]|20)\d{2}\b|\bborn\b.{0,28}\b1[789]\d{2}\b)", sl.content, re.I):
+                    base += 1.25
             if sl.kind == "table" and sl.tokens <= 140 and re.search(r"\b\d+\b", sl.content):
                 # Reward compact measured/data tables so they aren't hidden behind prose summaries!
                 if re.search(r"\b(?:measured|test|benchmark|server|jobs?|memory|latency|mb|ms|weeks?|ordinance|lost)\b", f"{q_low} {sl.content.lower()}"):

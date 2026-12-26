@@ -724,6 +724,31 @@ def test_v14_xml_not_locked_non_edgar_large_html_prose_and_release_priority() ->
     assert "go.dev/doc/devel/release" in docs_go[r.rank_documents("newest Go first stable feature series release notes", docs_go)[0].index]["url"]
 
 
+def test_v15_biography_birth_year_doc_and_slice_and_patch_demotion() -> None:
+    """Regression V15: biography docs & Born slices rank #1 over monument pages; patch URLs drop on initial series queries."""
+    r = HybridRanker()
+    docs_bio = [
+        {"url": "https://en.wikipedia.org/wiki/Louvre_Pyramid", "title": "Louvre Pyramid", "text": "The Louvre Pyramid was designed by I. M. Pei and completed in 1989."},
+        {"url": "https://humansofhistory.com/person/i-m-pei", "title": "I. M. Pei", "text": "I. M. Pei (April 26, 1917 – May 16, 2019) was a Chinese-American architect."},
+    ]
+    assert "i-m-pei" in docs_bio[r.rank_documents("biography birth year of the architect who designed the Louvre Pyramid", docs_bio)[0].index]["url"]
+
+    html_bio = """<html><body>
+      <h2>Biography</h2><p>Henry Dunant (8 May 1828 – 30 October 1910) was a Swiss humanitarian born in Geneva.</p>
+      <h2>Nobel Peace Prize</h2><p>In 1901, Dunant was awarded the first-ever Nobel Peace Prize for founding the Red Cross.</p>
+    </body></html>"""
+    pa = analyze_page(html_bio, "https://en.wikipedia.org/wiki/Henry_Dunant")
+    top = r.rank_slices("first Nobel Peace Prize Geneva born Red Cross founder birth award year", pa.slices, max_items=2)
+    assert "1828" in pa.slices[top[0]].content
+
+    docs_sq = [
+        {"url": "https://sqlite.org/releaselog/3_50_1.html", "title": "SQLite 3.50.1", "text": "SQLite 3.50.1 patch release bug fixes"},
+        {"url": "https://sqlite.org/chronology.html", "title": "SQLite Chronology", "text": "SQLite 3.50.0 2025-05-29 3.49.0 2025-02-06 initial stable minor series"},
+    ]
+    assert "chronology.html" in docs_sq[r.rank_documents("newest SQLite 3.x minor series initial stable release", docs_sq)[0].index]["url"]
+
+
+
 
 
 
