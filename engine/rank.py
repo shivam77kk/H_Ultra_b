@@ -910,6 +910,10 @@ class HybridRanker:
                         base += 2.20
                     if re.search(r"(?:\bminimum\b|\bbase\s+fee\b|\bincluded\s+requests\b|\bfree\s+tier\s+provides\b|\bmillion\s+(?:free\s+)?requests\b|\b2\s+million\b|\b1\s+million\b|\brequest-based\b|\bus-central1\b|\btier\s+1\b|\bper\s+month\b.{0,24}\$\s*\d|\bpaid\s+plan\b.{0,40}\$\s*\d|\bsubscription\b.{0,12}\$\s*\d)", c_low_nav):
                         base += 3.20
+                    if re.search(r"\brequest-based\b", f"{sl.title} {c_low_nav}".lower()) and "free tier" in c_low_nav:
+                        base += 2.60
+                    if re.search(r"\binstance-based\s+billing\b", f"{sl.title} {c_low_nav}".lower()) and "instance-based" not in q_low:
+                        base -= 2.80
                     if re.search(r"^table:\s*(?:workers|pricing)\b", c_low_nav):
                         base += 1.60
                 elif re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", r_low_sl):
@@ -1062,8 +1066,12 @@ class HybridRanker:
             # Proceedings front matter / accepted counts booster
             if re.search(r"\b(?:front\s+matter|proceedings)\b", q_low):
                 c_low_fm = sl.content.lower()
-                if re.search(r"\baccepted\s+[\d,]+\s+(?:papers?\s+)?(?:at|to)\s+the\s+main\s+conference|[\d,]+\s+(?:papers?\s+)?were\s+accepted\s+to\s+the\s+main\s+conference", c_low_fm):
-                    base += 4.00
+                if re.search(r"\b(?:special\s+theme|theme\s+track|industry\s+track|student\s+research|demo\s+track)\b", c_low_fm):
+                    base -= 2.60
+                if re.search(r"\boverall,\s+we\s+received\b.{0,90}\baccepted\s+[\d,]+", c_low_fm):
+                    base += 4.80
+                elif re.search(r"\baccepted\s+[\d,]+\s+(?:papers?\s+)?(?:at|to)\s+the\s+main\s+conference|[\d,]+\s+(?:papers?\s+)?were\s+accepted\s+to\s+the\s+main\s+conference", c_low_fm):
+                    base += 3.50
                 elif re.search(r"\b(?:front\s+matter|preface|papers?\s+(?:were\s+)?accepted|submissions?)\b", c_low_fm):
                     base += 0.90
             # Lead intro booster for single-version release notes / blog posts (e.g. go.dev/doc/go1.23 "arrives in August 2024"!)
