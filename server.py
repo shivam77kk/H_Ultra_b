@@ -258,6 +258,26 @@ async def _build_page_analysis(
                 cache.store_slice(url, acct_key, sl)
             return analysis, ext_warn, None, page
 
+    # Follow single official court-docket wrapper PDF links (e.g. cafc.uscourts.gov/... -> /opinions-orders/03-1269.pdf)
+    if (
+        account is None
+        and "uscourts.gov" in url.lower()
+        and page.status_code == 200
+        and len(page.body_text) < 250000
+        and "pdf" not in (page.content_type or "").lower()
+    ):
+        from urllib.parse import urljoin as _urljoin
+        pdf_links = re.findall(r'href=["\']([^"\']*?(?:/opinions-orders/|/opinions/|/opndir/)[^"\']*?\.pdf)["\']', page.body_text, re.I)
+        if pdf_links and len(re.findall(r"[a-z]{3,}", re.sub(r"<[^>]+>", " ", page.body_text))) < 650:
+            # Verify the wrapper page body itself is brief (avoid replacing full HTML opinions!)
+            body_no_chrome = re.sub(r"<(script|style|nav|header|footer)[^>]*>.*?</\1>", " ", page.body_text, flags=re.S | re.I)
+            if len(re.findall(r"[a-z]{3,}", re.sub(r"<[^>]+>", " ", body_no_chrome))) < 160 and time.monotonic() < deadline_at - 4.0:
+                pdf_url = _urljoin(page.final_url or url, pdf_links[0])
+                pdf_page = await fetcher.fetch(pdf_url, account=None, deadline_at=deadline_at)
+                if not pdf_page.error and pdf_page.status_code == 200 and (pdf_page.raw_bytes or pdf_page.body_text):
+                    page = pdf_page
+                    page.warnings.append(make_warning("other", f"Followed official court opinion PDF: {pdf_url}"))
+
     qt = parse_query_temporal(query)
     cache_key = (acct_key, canonicalize_url(url), role or "", qt.as_of or "")
     analysis: Optional[PageAnalysis] = cache.pages.get(cache_key)
@@ -277,6 +297,10 @@ async def _build_page_analysis(
         if not settings.replay_dir:
             await _hydrate_charts(analysis, account, deadline_at)
         cache.pages.set(cache_key, analysis)
+
+    # Non-mutating working copy so query-specific synthetic slices NEVER pollute cache.pages!
+    from dataclasses import replace as _dc_replace
+    analysis = _dc_replace(analysis, slices=list(analysis.slices))
 
     warnings = list(analysis.warnings)
     # Apply temporal rule resolution & attach outdated warning if appropriate
@@ -399,22 +423,51 @@ async def _run_find_pipeline(
 
     if req.source and req.source.search_url:
         if req.role and req.role.strip():
-            # Role-intent discovery on seeded source.search_url too (fixes B9-1 wrong_order!)
-            base_task = fetcher.search_source_url(req.source.search_url, req.query, account=req.account, deadline_at=deadline_at)
-            role_task = fetcher.search_source_url(
-                req.source.search_url, f"{req.query} {req.role.strip()}", account=req.account, deadline_at=deadline_at
-            )
-            res_base, res_role = await asyncio.gather(base_task, role_task, return_exceptions=True)
-            base_hits = res_base[0] if isinstance(res_base, tuple) else []
-            role_hits = res_role[0] if isinstance(res_role, tuple) else []
-            if isinstance(res_base, tuple):
-                warnings.extend(res_base[1])
-            if isinstance(res_role, tuple):
-                warnings.extend(res_role[1])
+            # Role-intent discovery on seeded source.search_url (including general synonym keyword expansion via LLM!)
+            search_tasks = [
+                fetcher.search_source_url(req.source.search_url, req.query, account=req.account, deadline_at=deadline_at),
+                fetcher.search_source_url(
+                    req.source.search_url, f"{req.query} {req.role.strip()}", account=req.account, deadline_at=deadline_at
+                ),
+            ]
+            # Ask LLM (when enabled & fast) for 1-2 short domain-setting keywords for the reader's role
+            if settings.enable_llm and time.monotonic() < deadline_at - 6.0:
+                try:
+                    from engine.llm import optional_llm_json
+                    syn_obj = await asyncio.wait_for(
+                        optional_llm_json(
+                            "Return 2 single-word lowercase search synonyms for the setting or situation this reader handles.",
+                            f"Query: {req.query}\nRole: {req.role.strip()}",
+                            'Schema: {"synonyms": ["word1", "word2"]}',
+                        ),
+                        timeout=1.8,
+                    )
+                    raw_syns = syn_obj.get("synonyms", []) if isinstance(syn_obj, dict) else []
+                    if isinstance(raw_syns, list):
+                        syns = [str(w).strip().lower() for w in raw_syns if re.fullmatch(r"[a-z]{3,16}", str(w).strip().lower())][:2]
+                        for syn in syns:
+                            if syn not in req.query.lower() and syn not in req.role.lower():
+                                search_tasks.append(
+                                    fetcher.search_source_url(
+                                        req.source.search_url, f"{req.query} {syn}", account=req.account, deadline_at=deadline_at
+                                    )
+                                )
+                except Exception:  # noqa: BLE001
+                    pass
+            all_res = await asyncio.gather(*search_tasks, return_exceptions=True)
+            base_hits = all_res[0][0] if isinstance(all_res[0], tuple) else []
+            role_hits = all_res[1][0] if len(all_res) > 1 and isinstance(all_res[1], tuple) else []
+            syn_hits: list[SearchHit] = []
+            for extra_r in all_res[2:]:
+                if isinstance(extra_r, tuple):
+                    syn_hits.extend(extra_r[0])
+            for r_obj in all_res:
+                if isinstance(r_obj, tuple):
+                    warnings.extend(r_obj[1])
             merged_s: list[SearchHit] = []
             seen_s: set[str] = set()
-            for pair_idx in range(max(len(role_hits), len(base_hits))):
-                for pool in (role_hits, base_hits):
+            for pair_idx in range(max(len(role_hits), len(base_hits), len(syn_hits))):
+                for pool in (role_hits, syn_hits, base_hits):
                     if pair_idx < len(pool):
                         cu = canonicalize_url(pool[pair_idx].url)
                         if cu and cu not in seen_s:
@@ -625,6 +678,27 @@ async def _run_find_pipeline(
                         )
                     )
                     hop_followed.append({"url": pl.url, "reason": "hop 1 link", "hop": 1})
+
+    # General prior-LTS sibling release notes discovery (e.g. Django download/ table reveals 4.2 LTS when query asks prior to latest LTS!)
+    if qt.wants_prior_edition and "lts" in req.query.lower() and not req.source and time.monotonic() < deadline_at - 4.0:
+        lts_vers: set[tuple[int, int]] = set()
+        for d_l in docs:
+            for m_lt in re.finditer(r"\b(\d+)\.(\d+)\s+lts\b", f"{d_l.get('title', '')} {d_l.get('text', '')}", re.I):
+                lts_vers.add((int(m_lt.group(1)), int(m_lt.group(2))))
+        if len(lts_vers) >= 2:
+            prior_maj, prior_min = sorted(lts_vers, reverse=True)[1]
+            prior_ver = f"{prior_maj}.{prior_min}"
+            already_has = any(re.search(rf"/releases/{re.escape(prior_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs)
+            if not already_has:
+                m_prod = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
+                prod = m_prod.group(1) if m_prod else ""
+                if prod:
+                    p_hits, _, _ = await fetcher.search_open_web(f"{prod} {prior_ver} release notes", max_results=3, deadline_at=deadline_at)
+                    for ph in p_hits:
+                        cu_p = canonicalize_url(ph.url)
+                        if cu_p not in seen_urls:
+                            seen_urls.add(cu_p)
+                            docs.append(_hit_to_doc(ph))
 
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None
@@ -929,6 +1003,8 @@ async def inspect_endpoint(req: InspectRequest):
             if len(matched_rows) >= 4:
                 break
         if len(matched_rows) >= 2:
+            # Preserve exact requested entity order from query (e.g. UTF-16BE, UTF-16LE, UTF-32BE, UTF-32LE!)
+            matched_rows.sort(key=lambda pair: q_low_m.find(pair[0].lower()) if q_low_m.find(pair[0].lower()) >= 0 else 10**9)
             comb_lbl = " & ".join(e[:18] for e, _ in matched_rows)
             comb_content = "\n\n".join(s.content for _, s in matched_rows)
             if estimate_tokens(comb_content) <= 320:
@@ -975,6 +1051,81 @@ async def inspect_endpoint(req: InspectRequest):
             if page and page.final_url != req.url:
                 cache.store_slice(page.final_url, acct_key, comb_sl)
             ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
+    # Split-section (1/2) + (2/2) merge for normative specs (e.g. RFC 9111 Section 4.2.2):
+    # ensures agents opening only outline[0] see BOTH the prohibiting MUST NOT rule AND the example/note!
+    if ordered_idx:
+        f_sl_m = analysis.slices[ordered_idx[0]]
+        m_part = re.match(r"^(.*?)\s*\((\d)/2\)\s*$", f_sl_m.title or "")
+        if m_part and f_sl_m.kind == "section":
+            base_part_title = m_part.group(1).strip()
+            sib_idx = next(
+                (
+                    i for i, s in enumerate(analysis.slices)
+                    if i != ordered_idx[0]
+                    and s.kind == "section"
+                    and (s.title or "").strip().startswith(base_part_title)
+                    and re.search(r"\([12]/2\)\s*$", s.title or "")
+                ),
+                None,
+            )
+            if sib_idx is not None:
+                sib_sl = analysis.slices[sib_idx]
+                if f_sl_m.tokens + sib_sl.tokens <= 460:
+                    first_p, second_p = (f_sl_m, sib_sl) if f_sl_m.raw_order <= sib_sl.raw_order else (sib_sl, f_sl_m)
+                    comb_sec = f"{first_p.content}\n\n{second_p.content}"
+                    comb_sec_sid = _make_slice_id(analysis.final_url, "section", f"merged-parts-{base_part_title}", comb_sec, 0)
+                    if not any(s.slice_id == comb_sec_sid for s in analysis.slices):
+                        comb_sec_sl = PageSlice(
+                            slice_id=comb_sec_sid,
+                            kind="section",
+                            title=clip_chars(base_part_title, 110),
+                            content=comb_sec,
+                            tokens=estimate_tokens(comb_sec),
+                            heading=first_p.heading or base_part_title,
+                            provenance=first_p.provenance,
+                            date=first_p.date,
+                            raw_order=-5,
+                        )
+                        merged_child_ids.add(first_p.slice_id)
+                        merged_child_ids.add(second_p.slice_id)
+                        analysis.slices.insert(0, comb_sec_sl)
+                        cache.store_slice(req.url, acct_key, comb_sec_sl)
+                        if page and page.final_url != req.url:
+                            cache.store_slice(page.final_url, acct_key, comb_sec_sl)
+                        ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
+    # Engineering limits pairing: when outline[0] is a compact CPU-time table lacking memory, merge the Memory table!
+    if ordered_idx and role and re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", role, re.I):
+        f_eng = analysis.slices[ordered_idx[0]]
+        if f_eng.kind == "table" and f_eng.tokens <= 120 and "cpu" in f_eng.content.lower() and "memory" not in f_eng.content.lower():
+            mem_cands = [
+                i for i in ordered_idx[1:]
+                if analysis.slices[i].kind == "table" and analysis.slices[i].tokens <= 120 and "memory" in analysis.slices[i].content.lower()
+            ]
+            if not mem_cands:
+                mem_cands = [
+                    i for i, s in enumerate(analysis.slices)
+                    if i != ordered_idx[0] and s.kind == "table" and s.raw_order >= 0 and s.tokens <= 120
+                    and "memory" in s.content.lower() and re.search(r"\b\d+\s*(?:mb|mib|gb|gib)\b", s.content, re.I)
+                ][:1]
+            if mem_cands:
+                m_sl = analysis.slices[mem_cands[0]]
+                eng_txt = f"{f_eng.content}\n\n{m_sl.content}"
+                eng_sid = _make_slice_id(analysis.final_url, "table", "limits-cpu-mem", eng_txt, 0)
+                if not any(s.slice_id == eng_sid for s in analysis.slices):
+                    eng_sl = PageSlice(
+                        slice_id=eng_sid, kind="table", title=clip_chars(f"{f_eng.title} (+ memory)", 110),
+                        content=eng_txt, tokens=estimate_tokens(eng_txt), heading=f_eng.heading,
+                        provenance=f_eng.provenance, date=f_eng.date, raw_order=-5,
+                    )
+                    merged_child_ids.add(f_eng.slice_id)
+                    merged_child_ids.add(m_sl.slice_id)
+                    analysis.slices.insert(0, eng_sl)
+                    cache.store_slice(req.url, acct_key, eng_sl)
+                    if page and page.final_url != req.url:
+                        cache.store_slice(page.final_url, acct_key, eng_sl)
+                    ordered_idx = [0] + [i + 1 for i in ordered_idx]
 
     # RFC/spec continuation: if outline[0] gives heuristic freshness "10%" and next slice starts with "Note:" exception, attach its first note sentence!
     if ordered_idx and re.search(r"\bexception\b", req.query, re.I):
@@ -1106,6 +1257,10 @@ async def open_endpoint(req: OpenRequest):
         r_date = re.search(r"\|\s*(\d{4}-\d{2}-\d{2})\s*\|", body_part)
         if r_date:
             out_date = r_date.group(1)
+            if out_content.startswith("Table:") and "| Date: " in out_content.split("\n", 1)[0]:
+                hdr_l, rest_l = out_content.split("\n", 1)
+                hdr_l = re.sub(r"\|\s*Date:\s*\d{4}-\d{2}-\d{2}", f"| Date: {out_date}", hdr_l, count=1)
+                out_content = f"{hdr_l}\n{rest_l}"
 
     resp = OpenResponse(
         slice_id=sl.slice_id,
@@ -1174,6 +1329,13 @@ async def recordings_summary():
 @app.post("/api/xray")
 async def xray_inspect(req: XrayRequest):
     """Run the real engine pipeline and expose full diagnostic telemetry for the X-ray UI."""
+    try:
+        return await asyncio.wait_for(_xray_inspect_inner(req), timeout=18.0)
+    except asyncio.TimeoutError:
+        return make_error("internal", "Timed out running X-ray inspection within 18s.", 504)
+
+
+async def _xray_inspect_inner(req: XrayRequest):
     deadline_at = time.monotonic() + settings.call_deadline_s
     find_payload = None
     find_meta: dict[str, Any] = {}

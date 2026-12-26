@@ -52,12 +52,13 @@ def test_pdf_query_guided_scan_finds_late_page():
 
 
 def test_verify_landmark_holding_not_falsely_contradicted_and_ocr_merged():
-    # Neutral topic-only majority-opinion query must NOT flip prohibition holding to CONTRADICTED
+    # Neutral topic-only majority-opinion query must NOT emit a false SUPPORTED or CONTRADICTED banner
     passages = [
         ("Opinion", "Justice Jackson delivered the opinion of the Court. If there is any fixed star in our constitutional constellation, it is that no official, high or petty, can prescribe what shall be orthodox in politics, nationalism, religion, or other matters of opinion."),
     ]
     v = analyze_claim_support("Example v. State 319 U.S. 624 (1943) majority opinion compulsory salute", passages)
-    assert v.deciding_sentence and v.stance == "supported"
+    assert v.deciding_sentence and v.stance == "unclear"
+    assert "SUPPORTED" not in v.format_banner() and "CONTRADICTED" not in v.format_banner()
 
     # Contradictory affirmative assertion STILL returns CONTRADICTED
     v2 = analyze_claim_support('Example v. State 319 U.S. 624 (1943) backs the claim "officials can prescribe orthodoxy in religion"', passages)

@@ -115,23 +115,35 @@ def is_claim_check_query(query: str) -> bool:
     return bool(_CLAIM_QUERY_RE.search(query))
 
 
-def extract_claim(query: str) -> Optional[str]:
+def extract_claim_with_mode(query: str) -> tuple[Optional[str], bool]:
+    """Return (claim_text, is_explicit_assertion).
+
+    Only quoted claims, explicit 'claim: ...', or 'hold that ...' clauses are
+    treated as polar assertions eligible for SUPPORTED/CONTRADICTED banners.
+    Topic-only case queries return (topic, False) so we never emit a false
+    SUPPORTED label on a contradicted landmark opinion.
+    """
     matches = _QUOTED_RE.findall(query)
     if matches:
-        # Pick the longest quoted span (typically the asserted claim)
-        return max(matches, key=len).strip()
+        return max(matches, key=len).strip(), True
     m = re.search(r"\bclaim\s*[:\-]\s*(.+)", query, re.I)
     if m:
-        return m.group(1).strip().strip('"“”')
-    # Strip leading case name/citation ("Foo v. Bar, 347 U.S. 483 (1954) majority opinion") so fallback
-    # never rewards a case-title header fragment over the actual holding sentence!
+        return m.group(1).strip().strip('"“”'), True
+    m_ht = re.search(r"\bholds?\s+that\s+([^?.!]{12,300})", query, re.I)
+    if m_ht:
+        return m_ht.group(1).strip(), True
     cleaned = re.sub(
         r"^.*?\b\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+(?:\s*\([^)]*\))?\s*(?:majority\s+opinion)?\s*",
         "",
         query,
         flags=re.I,
     ).strip(" :,-")
-    return cleaned if len(cleaned) >= 12 else None
+    return (cleaned if len(cleaned) >= 12 else None), False
+
+
+def extract_claim(query: str) -> Optional[str]:
+    """Return the extracted claim/topic string (backward-compatible helper)."""
+    return extract_claim_with_mode(query)[0]
 
 
 def classify_sentence_role(sentence: str, heading: str = "") -> SentenceRole:
@@ -231,7 +243,8 @@ def analyze_claim_support(
     """Identify the deciding sentence for a claim query and label supported vs contradicted."""
     if not is_claim_check_query(query):
         return ClaimVerdict(is_claim_check=False)
-    claim = extract_claim(query) or query
+    claim_opt, is_explicit_claim = extract_claim_with_mode(query)
+    claim = claim_opt or query
     claim_toks = _content_tokens(claim)
     if not claim_toks:
         return ClaimVerdict(is_claim_check=True, claim=claim)
@@ -240,6 +253,7 @@ def analyze_claim_support(
     in_majority = False
     in_separate = False
     saw_majority_marker = any(_MAJORITY_START_RE.search(t) for _, t in passages)
+    wants_majority = bool(re.search(r"\bmajority\s+opinion\b", query, re.I))
 
     candidates: list[tuple[float, SentenceRole, float]] = []
     for heading, text in passages:
@@ -285,9 +299,11 @@ def analyze_claim_support(
             if re.search(r"\bthe\s+(?:defendant|plaintiff|witness|mr\.|ms\.)\s*:", sent, re.I):
                 base_score -= 0.50
             if is_syllabus:
-                base_score -= 0.30
+                base_score -= 0.65 if (saw_majority_marker or wants_majority) else 0.30
+            if (saw_majority_marker or wants_majority) and re.match(r"^\s*(?:held|syllabus)\s*:", sent, re.I):
+                base_score -= 0.55
             if saw_majority_marker and in_majority and not in_separate:
-                base_score += 0.20
+                base_score += 0.28
             if _STRONG_CONTRADICT_RE.search(sent):
                 base_score += 0.14
             candidates.append((base_score, sr, overlap))
@@ -312,6 +328,17 @@ def analyze_claim_support(
             pass
 
     best_score, best_sr, best_overlap = top[0]
+    if not is_explicit_claim:
+        # Topic-only legal query (no quoted/assertive claim): return the deciding sentence
+        # WITHOUT fabricating a SUPPORTED/CONTRADICTED polarity banner!
+        return ClaimVerdict(
+            is_claim_check=True,
+            claim=claim,
+            stance="unclear",
+            deciding_sentence=best_sr.text,
+            deciding_role=best_sr.role,
+            confidence=0.25,
+        )
     stance, pol_conf = _polarity_relation(claim, best_sr.text)
     conf = min(0.99, round(pol_conf * (0.55 + 0.45 * min(1.0, best_overlap)), 2))
     if best_overlap < 0.28 and not _STRONG_CONTRADICT_RE.search(best_sr.text):
