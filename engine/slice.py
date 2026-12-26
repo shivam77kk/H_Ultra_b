@@ -668,7 +668,17 @@ def analyze_pdf(
             for w in words:
                 wt = max(1, estimate_tokens(w))
                 if w_buf and w_tok + wt > 240:
-                    body = " ".join(w_buf)
+                    # Prefer splitting at the last sentence boundary in the trailing half so PDF holdings never chop mid-clause!
+                    split_at = len(w_buf)
+                    min_keep = max(8, len(w_buf) // 2)
+                    for bi in range(len(w_buf) - 1, min_keep - 1, -1):
+                        bw = w_buf[bi]
+                        if bw.endswith((".", "?", "!", '."', ".”", ".)")) and not re.match(r"^(?:Mr|Ms|Dr|No|Inc|Corp|Co|Ltd|Jr|Sr|St|v|vs|U\.S|F|Cir|Supp|Ed|pp|p|Art|Sec|Ch)\.$", bw, re.I):
+                            split_at = bi + 1
+                            break
+                    emit_buf = w_buf[:split_at]
+                    tail_buf = w_buf[split_at:]
+                    body = " ".join(emit_buf)
                     title_s = clip_chars(f"[PDF] {doc_title} (p.{p_idx+1}.{chunk_idx+1})", 110)
                     slices.append(
                         PageSlice(
@@ -685,8 +695,12 @@ def analyze_pdf(
                     )
                     order += 1
                     chunk_idx += 1
-                    overlap = w_buf[-20:] if len(w_buf) > 20 else w_buf[-5:]
-                    w_buf = [*overlap, w]
+                    if tail_buf:
+                        # Clean sentence-aligned continuation (zero mid-sentence chopping!)
+                        w_buf = [*tail_buf, w]
+                    else:
+                        overlap = emit_buf[-20:] if len(emit_buf) > 20 else emit_buf[-5:]
+                        w_buf = [*overlap, w]
                     w_tok = sum(max(1, estimate_tokens(x)) for x in w_buf)
                 else:
                     w_buf.append(w)

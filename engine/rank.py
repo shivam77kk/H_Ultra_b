@@ -240,7 +240,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|/video/|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf)\.|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref)\.|^https?://(?:www\.)?tickets-[a-z0-9\-]+\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench)", u):
                 return True
             if "official" in q_low_d and "/draft/" in u:
                 return True
@@ -287,13 +287,23 @@ class HybridRanker:
                     m_ed = re.search(r"-(20\d{2})(0[1-9]|1[0-2])\d{2}\.htm", u)
                     if m_ed and int(m_ed.group(1)) == want_yr and int(m_ed.group(2)) != want_mo:
                         return True
-            # On official release queries, drop medium/third-party app-engine runtime docs & preview/rc announcements unless requested
-            if re.search(r"\bofficial\b", q_low_d) and re.search(r"\b(?:release|series|stable)\b", q_low_d):
+            # On official/initial/series release queries, drop medium/app-engine docs, preview/rc & patch announcements unless requested
+            if re.search(r"\b(?:official|initial|first\s+stable|series)\b", q_low_d) and re.search(r"\b(?:release|series|stable)\b", q_low_d):
                 if "medium.com/" in u:
                     return True
                 if "/appengine/" in u and "app engine" not in q_low_d:
                     return True
                 if re.search(r"(?:/en/dev/|preview\d*-released|rc\d*-released|alpha\d*-released|beta\d*-released)", u) and not re.search(r"\b(?:preview|rc|alpha|beta|dev)\b", q_low_d):
+                    return True
+            if re.search(r"\b(?:initial\s+release|minor\s+series|x\.y\.0|first\s+stable|initial\s+stable)\b", q_low_d) and not re.search(r"\b(?:patch|point\s+release)\b", q_low_d):
+                if re.search(r"(?:/releaselog/\d+_\d+_[1-9]\d*\.html|-\d+-\d+-[1-9]\d*-released)", u):
+                    return True
+            # If query specifies major series like "3.x" (e.g. "Ruby 3.x"), filter out different major release announcements (e.g. ruby-4-0-0)
+            m_mx = re.search(r"\b([a-z]{2,16})\s+(\d+)\.x\b", q_low_d)
+            if m_mx and re.search(r"\brelease", q_low_d):
+                prod_mx, maj_mx = m_mx.group(1), m_mx.group(2)
+                m_ru = re.search(rf"/{re.escape(prod_mx)}-(\d+)-\d+-\d+-released", u)
+                if m_ru and m_ru.group(1) != maj_mx:
                     return True
             if "cloud run" in q_low_d and re.search(r"(?:/sql/docs/quotas|/docs/quotas/overview)", u):
                 return True
@@ -308,14 +318,16 @@ class HybridRanker:
                 if re.search(r"/releaselog/\d+_\d+_[1-9]\d*\.html", u):
                     return True
             if is_10k_q and target_fy and "/archives/edgar/data/" in u:
+                # Filter SEC comment letters (filename1.htm), XBRL report viewer stubs (R1.htm), raw .txt submissions, and Exhibit 31/32 certifications!
+                if re.search(r"(?:/filename\d+\.html?$|/r\d{1,3}\.html?$|\.txt(?:\?|$)|(?:x|-)exhibit[-_]?\d+|exhibit[-_]?(?:3[12]|10|21|23))", u):
+                    return True
                 m_a = re.search(r"/000\d{7}(\d{2})\d{6}/", u)
                 if m_a and abs((2000 + int(m_a.group(1))) - target_fy) >= 2:
                     return True
-                # Detect Q1 next-FY 10-Q (e.g. aapl-20231230.htm vs FY2023 aapl-20230930.htm)
+                # Drop wrong-fiscal-year primary filing HTML (e.g. aapl-20220924.htm on a FY2023 10-K query!)
                 m_d = re.search(r"-(20\d{2})(1[0-2]|0[1-9])\d{2}\.htm", u)
-                if m_d and int(m_d.group(1)) == target_fy and "10-k" in q_low_d:
-                    # Keep only matching filing year; drop obvious quarterly accession if another exists
-                    pass
+                if m_d and int(m_d.group(1)) < target_fy and "10-k" in q_low_d:
+                    return True
             return False
 
         # Prefer clean docs (keep index mapping back to original docs list!)
@@ -328,12 +340,31 @@ class HybridRanker:
             party_tok = m_party.group(1) if m_party else ""
             prim_court = [
                 i for i in (clean_orig or list(range(n)))
-                if re.search(r"(?:tile\.loc\.gov/.*?usrep|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|uscourts\.gov|courtlistener\.com|justia\.com/cases)", str(docs[i].get("url", "")).lower())
+                if re.search(r"(?:tile\.loc\.gov/.*?usrep|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|uscourts\.gov|govinfo\.gov/content/pkg/uscourts|caselaw\.findlaw\.com|app\.midpage\.ai|courtlistener\.com|justia\.com/cases)", str(docs[i].get("url", "")).lower())
                 and "/docketpdf/" not in str(docs[i].get("url", "")).lower()
                 and (not party_tok or party_tok in f"{docs[i].get('title','')} {docs[i].get('url','')}".lower())
             ]
             if prim_court:
+                # Exact U.S. Reports citation isolation (e.g. "347 U.S. 483" keeps /supremecourt/text/347/483 and drops 413/455 & 353/230!)
+                m_us_iso = re.search(r"\b(\d{1,3})\s+u\.s\.\s+(\d{1,4})\b", q_low_d)
+                if m_us_iso:
+                    exact_us = [
+                        i for i in prim_court
+                        if re.search(rf"/supremecourt/text/{m_us_iso.group(1)}/{m_us_iso.group(2)}(?:/|$|\?)", str(docs[i].get("url", "")).lower())
+                        or f"{m_us_iso.group(1)} u.s. {m_us_iso.group(2)}" in f"{docs[i].get('title','')} {docs[i].get('text','')}".lower()
+                    ]
+                    if exact_us:
+                        prim_court = exact_us
                 clean_orig = prim_court
+            elif is_court_q and re.search(r"\b([a-z]{4,})\s+v\.\s+", q_low_d):
+                # Never let wrong-case court PDFs (e.g. 092799P.pdf Fesehaye or 241154.P.pdf Guandique) beat a real match!
+                party_tok = re.search(r"\b([a-z]{4,})\s+v\.\s+", q_low_d).group(1)
+                party_hits = [
+                    i for i in (clean_orig or list(range(n)))
+                    if party_tok in f"{docs[i].get('title','')} {docs[i].get('url','')} {docs[i].get('text','')}".lower()
+                ]
+                if party_hits:
+                    clean_orig = party_hits
         # Nobel / prize isolation: drop non-Nobel pages (e.g. army.mil) whenever >=1 real Nobel page exists!
         if re.search(r"\b(?:nobel|laureate|co-laureate|co-recipient)\b", q_low_d):
             nobel_only = [
@@ -342,6 +373,14 @@ class HybridRanker:
             ]
             if nobel_only:
                 clean_orig = nobel_only
+        # Authoritative primary registry XML/CSV isolation (e.g. iana.org/assignments/character-sets/character-sets.xml drops charset-reg & mirrors!)
+        if re.search(r"\b(?:registry|iana|mibenum|assignments)\b", q_low_d):
+            prim_xml = [
+                i for i in (clean_orig or list(range(n)))
+                if re.search(r"/assignments/[^/]+/[^/]+\.(?:xml|csv)(?:\?|$)", str(docs[i].get("url", "")).lower())
+            ]
+            if prim_xml:
+                clean_orig = prim_xml
         # Dead/blocked-host exclusion: drop known 400/403 hosts when >=1 healthy unblocked candidate remains!
         unblocked_only = [i for i in (clean_orig or list(range(n))) if not docs[i].get("blocked_host")]
         if unblocked_only:
@@ -612,8 +651,14 @@ class HybridRanker:
                 # Direct per-version official release-note pages beat /releases/ index pages (without hurting /downloads/releases/ vs /branches/)!
                 if re.search(r"/releases/?$", url_l) and "/downloads/" not in url_l:
                     src_adj -= 1.40
+                if re.search(r"/doc/devel/release", url_l) and any(re.search(r"/(?:blog|doc)/go\d+\.\d+", str(d0.get("url", "")).lower()) for d0 in docs):
+                    src_adj -= 1.80
                 if re.search(r"(?:/doc/go\d+\.\d+|/blog/go\d+\.\d+|/en/news/20\d{2}/\d{2}/\d{2}/[^/]+released|/releaselog/\d+_\d+_0\.html|/releases/\d+\.\d+(?:/|$))", url_l):
                     src_adj += 2.80
+                if "lts" in q_low_d and re.search(r"/releases/(\d+)\.(\d+)(?:/|$)", url_l):
+                    # Strongly prefer highest valid LTS release-note URL when multiple /releases/X.Y/ docs appear (e.g. 5.2 > 4.2 > 3.2 > 2.2)
+                    m_rv = re.search(r"/releases/(\d+)\.(\d+)(?:/|$)", url_l)
+                    src_adj += min(2.40, int(m_rv.group(1)) * 0.35 + int(m_rv.group(2)) * 0.08)
                 if re.search(r"/blog/go\d+\.\d+", url_l):
                     src_adj += 0.80
                 # Penalize draft subdomain & patch/preview release announcements when asking for initial X.Y.0 / series!
@@ -655,6 +700,11 @@ class HybridRanker:
                     want_city = (m_city_b.group(1) or m_city_b.group(2)).lower()
                     if want_city in f"{d.get('title','')} {d.get('text','')}".lower():
                         src_adj += 1.60
+                if re.search(r"\b(?:original\s+designer|father\s+of|as\s+distinct\s+from)\b", q_low_d):
+                    if re.search(r"\b(?:under\s+whose\s+direction.{0,40}\bcompleted|took\s+over)\b", t_low):
+                        src_adj -= 2.40
+                    if re.search(r"\b(?:designed\s+the\s+[a-z\s]+bridge|original\s+designer)\b", t_low) and not re.search(r"\bwith\s+his\s+father\b", t_low):
+                        src_adj += 2.20
                 if "/summary/" in url_l:
                     src_adj -= 1.80
             # Nobel/prize domain isolation + earliest-award selection + co-laureate gender disambiguation!
@@ -720,7 +770,7 @@ class HybridRanker:
                     src_adj -= 1.80
             if re.search(r"(?:/wiki/|/prizes/|/assignments/|/biographical/)", url_l):
                 src_adj += 0.25
-            if re.search(r"(?:/blog/|/obituaries/|/research-starters/|/tours-|/guided-tours/|physicstribune\.com|humansofhistory\.com|extime\.com|tours-in-paris\.com)", url_l) and not re.search(r"\b(?:blog|opinion)\b", q_low_d):
+            if re.search(r"(?:/blog/|/obituaries/|/research-starters/|/tours-|/guided-tours/|physicstribune\.com|humansofhistory\.com|extime\.com|tours-in-paris\.com|faculty_scholarship)", url_l) and not re.search(r"\b(?:blog|opinion)\b", q_low_d):
                 src_adj -= 0.35
             if "medal table" in q_low_d and "medal_table" in url_l:
                 src_adj += 0.65
@@ -1054,18 +1104,25 @@ class HybridRanker:
                 if re.search(r"\b(?:born|birth|biography)\b", q_low) or len(re.findall(r"\b\d{2,}\b", sl.content)) <= 2:
                     base -= 4.00
             if re.search(r"\b(?:birth|born|date\s+of\s+birth|award\s+year)\b", q_low):
-                if re.search(r"(?:\bborn\s*[:\-]?\s*(?:\d{1,2}\s+)?[a-z]+\s+\d{1,2}?,?\s*1[5-9]\d{2}\b|\b1[5-9]\d{2}\b\s*[–\-]\s*[^)\n]{0,28}\b(?:1[6-9]|20)\d{2}\b|\bborn\b.{0,36}\b1[5-9]\d{2}\b)", sl.content, re.I):
-                    base += 1.65
+                if re.search(r"(?:\bwhat\s+is\s+.{2,40}\s+best\s+known\s+for\b|\bafter\s+retiring\b)", f"{sl.title} {sl.content[:120]}", re.I) and not re.search(r"\bborn\b|\b1[5-9]\d{2}\s*[–\-]", sl.content, re.I):
+                    base -= 3.20
+                if re.search(r"(?:\bborn\s*[:\-]?\s*(?:\d{1,2}\s+)?[a-z]+\s+\d{1,2}?,?\s*1[5-9]\d{2}\b|\b1[5-9]\d{2}\b\s*[–\-]\s*[^)\n]{0,28}\b(?:1[6-9]|20)\d{2}\b|\bborn\b.{0,36}\b1[5-9]\d{2}\b|\bborn:\s*[a-z]+\s+\d{1,2},?\s*1[5-9]\d{2}\b)", sl.content, re.I):
+                    base += 2.20
                 elif not re.search(r"\b1[5-9]\d{2}\b", sl.content):
                     base -= 2.50
                 m_city_s = re.search(r"\b([a-z]{3,18})[- ]born\b|\bborn\s+(?:in|at)\s+([a-z]{3,18})\b", q_low)
                 if m_city_s and (m_city_s.group(1) or m_city_s.group(2)).lower() in sl.content.lower():
                     base += 1.60
+            # Suppress phone/mailing-address stub slices (e.g. NPS "570 685-4871")
+            if re.search(r"\b(?:mailing\s+address|phone|contact\s+us)\b", f"{sl.title} {sl.heading}".lower()) and sl.tokens < 45:
+                base -= 4.00
+            if sl.tokens < 12 and re.fullmatch(r"[\d\s().\-+]+", sl.content.strip()):
+                base -= 5.00
             if re.search(r"\b(?:namesake|named\s+(?:for|after)|origin\s+of\s+name|original\s+designer|father\s+of|architect)\b", q_low):
                 if sl.kind == "section" and re.search(r"\b(?:named\s+(?:for|after)\s+[A-Z]|designed\s+by\s+[A-Z]|original\s+designer|in\s+honou?r\s+of\s+[A-Z])\b", sl.content):
-                    base += 2.80
+                    base += 4.00
                 elif sl.kind == "section" and re.search(r"\b(?:named\s+(?:for|after)|designed\s+by|architect|father\s+of)\b", sl.content, re.I):
-                    base += 1.60
+                    base += 2.00
                 if sl.kind == "section" and re.search(r"\b[A-Z][a-z]+\s+[A-Z]\.\s+[A-Z][a-z]+\b", sl.content):
                     base += 0.65
                 if re.search(r"\boriginal\s+designer\b", q_low) and re.search(r"\b(?:designed\s+by\s+[A-Z][a-z]+|original\s+designer\s+[A-Z][a-z]+)\b", sl.content):

@@ -272,13 +272,16 @@ def analyze_claim_support(
 
         for sent in split_sentences(text):
             sent = re.sub(r"([a-z])-\s+([a-z])", r"\1\2", sent)
-            if len(sent) > 650 or len(sent.split()) < 9:
+            if len(sent) > 650 or (len(sent.split()) < 9 and not _STRONG_CONTRADICT_RE.search(sent)) or len(sent.split()) < 5:
                 continue
             # Reject ALL-CAPS case captions / OCR headers (e.g. "WEST VIRGINIA STATE BOARD OF EDUCATION ET AL. v.")
+            # Also reject Supreme Court / Cornell docket caption headers (e.g. "- Supreme Court - BROWN ET AL. v. BOARD...")
             alpha_chars = [c for c in sent if c.isalpha()]
             if alpha_chars and sum(1 for c in alpha_chars if c.isupper()) / len(alpha_chars) > 0.65:
                 continue
             if re.search(r"\bet\s+al\.\s+v\.?\s*$", sent, re.I) or sent.rstrip().endswith(" v."):
+                continue
+            if re.search(r"(?:^\s*[-•]\s*supreme\s+court\b|\bcases\s+for\s+\d+\s+u\.s\.|\bet\s+al\.\s+v\.\s+)", sent, re.I) and (sent.count("ET AL.") >= 1 or sent.count("et al.") >= 2):
                 continue
             if not re.search(r"\b(?:is|are|was|were|be|been|hold|holds|held|conclude|concludes|concluded|must|shall|cannot|violat\w*|requir\w*|prescrib\w*|entitl\w*|deni\w*|grant\w*|has|have|does|did|will|would|may|can|warn\w*|protect\w*)\b", sent, re.I):
                 continue

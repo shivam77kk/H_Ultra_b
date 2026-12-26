@@ -432,6 +432,11 @@ async def _run_find_pipeline(
 
     def _add_hits(new_hits: list[SearchHit]) -> None:
         for h in new_hits:
+            # Canonicalize legacy golang.org mirror -> go.dev and strip #fragments on release index pages
+            raw_u = h.url
+            if "golang.org/doc/devel/release" in raw_u.lower() or "go.dev/doc/devel/release" in raw_u.lower():
+                raw_u = re.sub(r"^https?://golang\.org/", "https://go.dev/", raw_u, flags=re.I).split("#", 1)[0]
+                h.url = raw_u
             cu = canonicalize_url(h.url)
             if cu and cu not in seen_urls:
                 seen_urls.add(cu)
@@ -592,8 +597,12 @@ async def _run_find_pipeline(
                     companion_q = f"{m_us.group(1).strip()} site:law.cornell.edu"
             elif re.search(r"\bv\.\s+[A-Z]", req.query) and re.search(r"\bf\.(?:2d|3d|4th)\b", req.query, re.I):
                 m_cs = re.search(r"^([A-Za-z][A-Za-z0-9.\s&'\-]{3,45}?\s+v\.\s+[A-Za-z0-9.\s&'\-]{2,35})", req.query)
+                m_cit = re.search(r"(\d+\s+F\.(?:2d|3d|4th)\s+\d+)", req.query, re.I)
                 if m_cs:
-                    companion_q = f"{m_cs.group(1).strip()} opinion pdf site:uscourts.gov"
+                    if m_cit:
+                        companion_q = f'"{m_cs.group(1).strip()}" "{m_cit.group(1).strip()}"'
+                    else:
+                        companion_q = f'"{m_cs.group(1).strip()}" opinion'
             if companion_q and time.monotonic() < deadline_at - 5.0:
                 main_res, comp_res = await asyncio.gather(
                     fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at),
@@ -724,43 +733,88 @@ async def _run_find_pipeline(
                     hop_followed.append({"url": pl.url, "reason": "hop 1 link", "hop": 1})
 
     # General prior-LTS sibling release notes discovery (works for BOTH latest LTS and prior LTS!)
-    if (qt.wants_prior_edition or qt.wants_latest) and "lts" in req.query.lower() and not req.source and time.monotonic() < deadline_at - 4.0:
+    # Also queries endoflife.date/api/<slug>.json when available so stale doc links (e.g. Django 2.2/3.2) never hide 5.2/4.2!
+    if (qt.wants_prior_edition or qt.wants_latest) and "lts" in req.query.lower() and not req.source and time.monotonic() < deadline_at - 2.5:
         lts_vers: set[tuple[int, int]] = set()
+        eol_dates: dict[tuple[int, int], str] = {}
         for d_l in docs:
             for m_lt in re.finditer(r"\b(\d+)\.(\d+)\s+lts\b", f"{d_l.get('title', '')} {d_l.get('text', '')}", re.I):
                 lts_vers.add((int(m_lt.group(1)), int(m_lt.group(2))))
+        eol_slug = ""
+        for d_l in docs:
+            m_eol = re.search(r"endoflife\.date/([a-z0-9\-]+)", str(d_l.get("url", "")).lower())
+            if m_eol:
+                eol_slug = m_eol.group(1)
+                break
+        if not eol_slug:
+            m_prod_eol = re.match(r"^([a-z][a-z0-9\-]{1,24})\b", req.query.strip().lower())
+            if m_prod_eol:
+                eol_slug = m_prod_eol.group(1)
+        if eol_slug and time.monotonic() < deadline_at - 2.0:
+            try:
+                pg_eol = await fetcher.fetch(
+                    f"https://endoflife.date/api/{eol_slug}.json",
+                    account=req.account,
+                    deadline_at=min(deadline_at - 1.5, time.monotonic() + 2.5),
+                )
+                if not pg_eol.error and pg_eol.status_code == 200 and pg_eol.body_text:
+                    import json as _json_eol
+                    arr_eol = _json_eol.loads(pg_eol.body_text)
+                    if isinstance(arr_eol, list):
+                        eol_lts_vers: set[tuple[int, int]] = set()
+                        for row_e in arr_eol:
+                            if not isinstance(row_e, dict) or not row_e.get("lts"):
+                                continue
+                            rd_e = str(row_e.get("releaseDate") or "")
+                            if qt.as_of and rd_e and rd_e > qt.as_of:
+                                continue
+                            m_cy = re.match(r"^(\d+)\.(\d+)", str(row_e.get("cycle") or ""))
+                            if m_cy:
+                                vk = (int(m_cy.group(1)), int(m_cy.group(2)))
+                                eol_lts_vers.add(vk)
+                                if rd_e:
+                                    eol_dates[vk] = rd_e
+                        if len(eol_lts_vers) >= 2:
+                            lts_vers = eol_lts_vers
+            except Exception:  # noqa: BLE001
+                pass
         if len(lts_vers) >= 2:
-            prior_maj, prior_min = sorted(lts_vers, reverse=True)[1]
-            prior_ver = f"{prior_maj}.{prior_min}"
-            already_has = any(re.search(rf"/releases/{re.escape(prior_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs)
-            if not already_has:
-                # Extract direct /releases/X.Y/ link from any fetched Django-like download/index page if present
+            pick_pos = 1 if qt.wants_prior_edition else 0
+            pick_maj, pick_min = sorted(lts_vers, reverse=True)[pick_pos]
+            pick_ver = f"{pick_maj}.{pick_min}"
+            pick_date = eol_dates.get((pick_maj, pick_min))
+            already_pick = any(re.search(rf"/releases/{re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs)
+            if not already_pick:
+                for d_l in list(docs):
+                    m_sib = re.match(r"^(https?://[^/]+(?:/[^/]+)*?/releases/)(?:\d+\.\d+/?)?$", d_l.get("url", ""))
+                    if m_sib:
+                        sib_u = f"{m_sib.group(1)}{pick_ver}/"
+                        cu_s = canonicalize_url(sib_u)
+                        if cu_s not in seen_urls:
+                            seen_urls.add(cu_s)
+                            docs.insert(
+                                0,
+                                _hit_to_doc(
+                                    SearchHit(
+                                        url=sib_u,
+                                        title=f"Release {pick_ver} notes" + (f" ({pick_date})" if pick_date else ""),
+                                        snippet=f"{pick_ver} LTS release notes" + (f" released {pick_date}" if pick_date else ""),
+                                        date=pick_date,
+                                        source="lts_sibling",
+                                    )
+                                ),
+                            )
+                        break
+            if not any(re.search(rf"/releases/{re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs):
                 m_prod = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
                 prod = m_prod.group(1) if m_prod else ""
-                if prod:
-                    p_hits, _, _ = await fetcher.search_open_web(f"{prod} {prior_ver} release notes", max_results=3, deadline_at=deadline_at)
+                if prod and time.monotonic() < deadline_at - 2.0:
+                    p_hits, _, _ = await fetcher.search_open_web(f"{prod} {pick_ver} release notes", max_results=3, deadline_at=deadline_at)
                     for ph in p_hits:
                         cu_p = canonicalize_url(ph.url)
                         if cu_p not in seen_urls:
                             seen_urls.add(cu_p)
-                            docs.append(_hit_to_doc(ph))
-            # Synthesize direct versioned release URL when a sibling /releases/X.Y/ URL exists
-            # (covers both latest LTS and prior LTS without relying on /releases/ index pages).
-            if len(lts_vers) >= 2:
-                pick_pos = 1 if qt.wants_prior_edition else 0
-                pick_maj, pick_min = sorted(lts_vers, reverse=True)[pick_pos]
-                pick_ver = f"{pick_maj}.{pick_min}"
-                already_pick = any(re.search(rf"/releases/{re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs)
-                if not already_pick:
-                    for d_l in list(docs):
-                        m_sib = re.match(r"^(https?://[^/]+(?:/[^/]+)*?/releases/)(?:\d+\.\d+/?)?$", d_l.get("url", ""))
-                        if m_sib:
-                            sib_u = f"{m_sib.group(1)}{pick_ver}/"
-                            cu_s = canonicalize_url(sib_u)
-                            if cu_s not in seen_urls:
-                                seen_urls.add(cu_s)
-                                docs.insert(0, _hit_to_doc(SearchHit(url=sib_u, title=f"Release {pick_ver} notes", snippet=f"{pick_ver} LTS release notes", source="lts_sibling")))
-                            break
+                            docs.insert(0, _hit_to_doc(ph))
 
     # General per-version official announcement/release-log link extraction from release-index pages
     # (e.g. go.dev/doc/devel/release -> /doc/go1.24, ruby-lang.org/en/downloads/releases/ -> /en/news/.../ruby-3-4-0-released/,
@@ -769,7 +823,7 @@ async def _run_find_pipeline(
         (qt.wants_latest or qt.wants_prior_edition)
         and not req.source
         and re.search(r"\b(?:official|announcement|release\s+log|release\s+notes|first\s+stable|initial)\b", req.query, re.I)
-        and time.monotonic() < deadline_at - 3.5
+        and time.monotonic() < deadline_at - 2.0
     ):
         idx_cands = [
             d_i for d_i in docs[:6]
@@ -1162,11 +1216,17 @@ async def inspect_endpoint(req: InspectRequest):
             "other", "notes", "value", "summary", "group", "type", "code", "count",
             "olympics", "summer", "winter", "medals", "medal", "standings", "games", "world", "cup",
             "country", "overall", "final", "province", "territory", "state", "release", "series", "tally",
+            "http", "https", "url", "uri", "get", "post", "put", "head", "delete", "patch",
+            "data", "text", "path", "host", "port", "body", "json", "html", "xml", "tcp", "udp",
+            "tls", "ssl", "client", "server", "header", "headers", "response", "request", "status",
+            "proxy", "cache", "format", "available", "reference", "section", "description", "title",
         })
         q_years = set(re.findall(r"\b(?:19|20)\d{2}\b", req.query))
         for idx_r in scan_indices:
             sr = analysis.slices[idx_r]
             if sr.kind != "table" or sr.tokens > 95 or "table summary:" in sr.title.lower():
+                continue
+            if "uri scheme" in sr.content.lower() and "uri scheme" not in q_low_m:
                 continue
             if re.search(r"wikipedia\s*—\s*table", sr.title.lower()) and not re.search(r"\|\s*(?:gf|ga|total|gold|silver|bronze|population)\s*\|", sr.content.lower()):
                 continue
