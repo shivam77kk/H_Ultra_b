@@ -305,12 +305,25 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
         found, w, backend_used = await fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at)
         warnings.extend(w)
         _add_hits(found)
-        # Role-intent discovery (B9): when reader role is supplied, fetch role-focused hits concurrently!
+        # Role-intent discovery (B9): interleave role-focused hits so they enter fetch_targets[:8]!
         if req.role and req.role.strip() and time.monotonic() < deadline_at - 5.0:
             role_res = await fetcher.search_open_web(
                 f"{req.query} {req.role.strip()}", max_results=6, deadline_at=deadline_at
             )
-            _add_hits(role_res[0])
+            role_hits = role_res[0]
+            if role_hits:
+                merged: list[SearchHit] = []
+                seen_m: set[str] = set()
+                for pair_idx in range(max(len(hits), len(role_hits))):
+                    for pool in (role_hits, hits):
+                        if pair_idx < len(pool):
+                            cu = canonicalize_url(pool[pair_idx].url)
+                            if cu and cu not in seen_m:
+                                seen_m.add(cu)
+                                merged.append(pool[pair_idx])
+                hits = merged
+                seen_urls.clear()
+                seen_urls.update(seen_m)
         if multi and len(sub_qs) > 1 and time.monotonic() < deadline_at - 4.5:
             tasks = [
                 fetcher.search_open_web(sq.query, max_results=5, deadline_at=deadline_at)
