@@ -91,6 +91,15 @@ bash run-benchmark.sh
 5. **Hard-coded rule guarantee**: Zero site names, domains, task IDs, lot numbers, dates, or answers appear anywhere in `server.py`, `engine/`, `ui/`, or `scripts/`.
 6. **Optional LLM**: Disabled by default (`ENABLE_LLM=0`). Full non-LLM path executes all features.
 
+## Documentation
+
+Full technical guides live in [`docs/`](docs/README.md):
+
+- [Architecture & Request Lifecycles](docs/ARCHITECTURE.md) — Mermaid diagrams, module map, caching/singleflight, Apple M5 CPU-vs-MPS rationale, security boundaries.
+- [API Contract (`agent-search/1`)](docs/API_CONTRACT.md) — exact schemas, byte/time caps, warning & error enums, `account` redaction, internal endpoints.
+- [Failure Classes & General Solutions](docs/FAILURE_CLASSES.md) — how classes `1, 2, 3, 4, 5, 6, 7, 9, 10` are handled and tested.
+- [Operations & Developer Guide](docs/OPERATIONS.md) — full `.env` reference, `run-benchmark.sh`, flight recorder, offline replay, debug loop.
+
 ## Testing & Verification
 
 ```bash
