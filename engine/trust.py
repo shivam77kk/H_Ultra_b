@@ -26,6 +26,7 @@ _PRIMARY_AUTHOR_RE = re.compile(
     r"we\s+(?:tested|measured|ran|benchmarked|profiled|observed|found|recorded|published)|"
     r"our\s+(?:measurements?|tests?|benchmark(?:s)?|experiment(?:s)?|results?)|"
     r"my\s+(?:test(?:s)?|benchmark(?:s)?|setup|measurements?)|"
+    r"replayed\s+from\s+a\s+log|i\s+counted\s+every|\d+-core\s+server|\b\d+[\d,]*\s+jobs?\s+a\s+day|"
     r"consolidated\s+(?:balance\s+sheets?|statements?)|form\s+10-k|proceedings\s+of|"
     r"united\s+states\s+court|en\s+banc|published\s+by|authored\s+by)\b",
     re.I,
@@ -33,7 +34,7 @@ _PRIMARY_AUTHOR_RE = re.compile(
 _LISTICLE_RE = re.compile(
     r"\b(?:top\s+\d+|best\s+\d+|\d+\s+(?:best|top|ways|reasons|picks|tools|tips|alternatives|things)|"
     r"ultimate\s+guide|complete\s+list|you\s+won't\s+believe|must[\s-]have|round[\s-]?up|"
-    r"ranked\s+for\s+20\d{2}|comparison\s+guide)\b",
+    r"ranked\s+for\s+20\d{2}|comparison\s+guide|compared\s+by\s+experts|our\s+experts\s+compared|our\s+list\s+has)\b",
     re.I,
 )
 _AFFILIATE_RE = re.compile(

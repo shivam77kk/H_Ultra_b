@@ -487,7 +487,7 @@ def analyze_pdf(
     final_url: str = "",
     extra_warnings: Optional[list[WarningItem]] = None,
     query_as_of: Optional[str] = None,
-    max_pages: int = 40,
+    max_pages: int = 80,
 ) -> PageAnalysis:
     """Extract multi-column text and structured tables from PDF bytes using PyMuPDF."""
     import pymupdf
@@ -531,41 +531,43 @@ def analyze_pdf(
 
         for p_idx in range(pages_to_read):
             page = doc[p_idx]
-            # 1. Extract structured tables on page first
-            try:
-                tf = page.find_tables()
-                for t_idx, tbl in enumerate(tf.tables[:8]):
-                    rows = tbl.extract() or []
-                    rows = [[_clean_cell_text(str(c or "")) for c in r] for r in rows if any(c for c in r)]
-                    if len(rows) < 2:
-                        continue
-                    headers = [c or f"Col {i+1}" for i, c in enumerate(rows[0])]
-                    md_lines = [
-                        f"Table (PDF p.{p_idx+1}) | " + (f"Date: {doc_date}" if doc_date else ""),
-                        "| " + " | ".join(headers) + " |",
-                        "| " + " | ".join("---" for _ in headers) + " |",
-                    ]
-                    for r in rows[1:61]:
-                        padded = r[: len(headers)] + [""] * max(0, len(headers) - len(r))
-                        md_lines.append("| " + " | ".join(padded) + " |")
-                    t_content = truncate_to_tokens("\n".join(md_lines), 320)
-                    t_title = clip_chars(f"[PDF Table] p.{p_idx+1} #{t_idx+1}: {' / '.join(headers[:3])}", 110)
-                    slices.append(
-                        PageSlice(
-                            slice_id=_make_slice_id(eff_url, "table", f"pdf-p{p_idx+1}-t{t_idx+1}", t_content, order),
-                            kind="table",
-                            title=t_title,
-                            content=t_content,
-                            tokens=estimate_tokens(t_content),
-                            heading=f"PDF Page {p_idx+1}",
-                            provenance="official",
-                            date=doc_date,
-                            raw_order=order,
+            # 1. Extract structured tables on page first (skip slow table finder on text-only court report PDFs!)
+            is_court_pdf = bool(re.search(r"usrep|supreme|circuit|opinion|v\.", f"{eff_url} {doc_title}", re.I))
+            if not is_court_pdf:
+                try:
+                    tf = page.find_tables()
+                    for t_idx, tbl in enumerate(tf.tables[:8]):
+                        rows = tbl.extract() or []
+                        rows = [[_clean_cell_text(str(c or "")) for c in r] for r in rows if any(c for c in r)]
+                        if len(rows) < 2:
+                            continue
+                        headers = [c or f"Col {i+1}" for i, c in enumerate(rows[0])]
+                        md_lines = [
+                            f"Table (PDF p.{p_idx+1}) | " + (f"Date: {doc_date}" if doc_date else ""),
+                            "| " + " | ".join(headers) + " |",
+                            "| " + " | ".join("---" for _ in headers) + " |",
+                        ]
+                        for r in rows[1:61]:
+                            padded = r[: len(headers)] + [""] * max(0, len(headers) - len(r))
+                            md_lines.append("| " + " | ".join(padded) + " |")
+                        t_content = truncate_to_tokens("\n".join(md_lines), 320)
+                        t_title = clip_chars(f"[PDF Table] p.{p_idx+1} #{t_idx+1}: {' / '.join(headers[:3])}", 110)
+                        slices.append(
+                            PageSlice(
+                                slice_id=_make_slice_id(eff_url, "table", f"pdf-p{p_idx+1}-t{t_idx+1}", t_content, order),
+                                kind="table",
+                                title=t_title,
+                                content=t_content,
+                                tokens=estimate_tokens(t_content),
+                                heading=f"PDF Page {p_idx+1}",
+                                provenance="official",
+                                date=doc_date,
+                                raw_order=order,
+                            )
                         )
-                    )
-                    order += 1
-            except Exception:  # noqa: BLE001
-                pass
+                        order += 1
+                except Exception:  # noqa: BLE001
+                    pass
 
             # 2. Extract reading-order multi-column blocks (PyMuPDF "blocks" preserves column reading flow)
             txt = page.get_text("text", sort=True) or ""

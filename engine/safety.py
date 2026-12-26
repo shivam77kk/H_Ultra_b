@@ -422,11 +422,15 @@ def classify_provenance(
     if tag is not None:
         cur: Optional[Tag] = tag
         depth = 0
-        while cur is not None and isinstance(cur, Tag) and depth < 6:
+        while cur is not None and isinstance(cur, Tag) and depth < 5:
+            if cur.name in {"html", "body", "main"}:
+                break
             cls = " ".join(cur.get("class") or []) if isinstance(cur.get("class"), list) else str(cur.get("class") or "")
+            # Ignore benign site-wide flags like "has-comments", "comments-enabled", "feedback-widget"
+            cls_clean = re.sub(r"\b(?:has|no|enable|enabled|with|allow|show)[-_](?:comment|review|feedback|discussion)s?\b", "", cls, flags=re.I)
             parts = [
                 cur.name or "",
-                cls,
+                cls_clean,
                 str(cur.get("id") or ""),
                 str(cur.get("role") or ""),
                 str(cur.get("aria-label") or ""),

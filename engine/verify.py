@@ -8,7 +8,8 @@ _CLAIM_QUERY_RE = re.compile(
     r"\b(?:back(?:s|ed|ing)?\s+the\s+claim|support(?:s|ed)?\s+or\s+contradict(?:s|ed)?|"
     r"contradict(?:s|ed)?\s+the\s+claim|verify\s+(?:the\s+|this\s+)?claim|"
     r"exact\s+sentence.{0,30}decide(?:s|d)?|does\s+.{3,60}\s+hold\s+that|"
-    r"true\s+or\s+false|supports?\s+the\s+proposition|cited\s+for\s+(?:the|this)\s+claim)\b",
+    r"true\s+or\s+false|supports?\s+the\s+proposition|cited\s+for\s+(?:the|this)\s+claim|"
+    r"majority\s+opinion|\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+)\b",
     re.I,
 )
 _QUOTED_RE = re.compile(r'["“]([^"”]{20,400})["”]')

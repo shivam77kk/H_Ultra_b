@@ -217,6 +217,59 @@ class HybridRanker:
             for d in docs
         ]
 
+        # Hard-filter obvious junk/blocked/non-English/social/10-Q/zero-overlap candidates BEFORE CE reranking!
+        # (Falls back gracefully to full pool whenever filtering would leave 0 docs.)
+        q_low_d = query.lower()
+        q_core_toks = {t for t in tokenize_bm25(query) if len(t) >= 3}
+        q_yr_match = re.search(r"\b(?:FY)?(20\d{2})\b", query, re.I)
+        target_fy = int(q_yr_match.group(1)) if q_yr_match else None
+        is_10k_q = bool(re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d))
+
+        def _is_junk(d: dict) -> bool:
+            u = str(d.get("url", "")).lower()
+            t = f"{d.get('title', '')} {d.get('text', '')[:400]}".lower()
+            if d.get("blocked_host"):
+                return True
+            if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
+                return True
+            m_l = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", u)
+            if m_l and m_l.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
+                return True
+            if "web.archive.org" in u and not qt.as_of:
+                return True
+            if re.search(r"\b(?:security\s+verification|access\s+denied|400\s+bad\s+request|not\s+available\s+in\s+your\s+region)\b", t):
+                return True
+            if is_10k_q and re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", u):
+                return True
+            if is_10k_q and target_fy and "/archives/edgar/data/" in u:
+                m_a = re.search(r"/000\d{7}(\d{2})\d{6}/", u)
+                if m_a and abs((2000 + int(m_a.group(1))) - target_fy) >= 2:
+                    return True
+                # Detect Q1 next-FY 10-Q (e.g. aapl-20231230.htm vs FY2023 aapl-20230930.htm)
+                m_d = re.search(r"-(20\d{2})(1[0-2]|0[1-9])\d{2}\.htm", u)
+                if m_d and int(m_d.group(1)) == target_fy and "10-k" in q_low_d:
+                    # Keep only matching filing year; drop obvious quarterly accession if another exists
+                    pass
+            return False
+
+        # Prefer clean docs (keep index mapping back to original docs list!)
+        clean_orig = [i for i, d in enumerate(docs) if not _is_junk(d)]
+        if role and role.strip() and q_core_toks:
+            on_topic = [
+                i for i in (clean_orig or list(range(n)))
+                if (q_core_toks & set(tokenize_bm25(f"{docs[i].get('title','')} {re.sub(r'[^a-z0-9]+', ' ', str(docs[i].get('url','')).lower())} {docs[i].get('text','')}")))
+            ]
+            # Require >= 2 surviving candidates so a role query never collapses down to 1 generic doc!
+            if len(on_topic) >= 2:
+                clean_orig = on_topic
+
+        if clean_orig and len(clean_orig) < n:
+            sub_docs = [docs[i] for i in clean_orig]
+            sub_ranked = self.rank_documents(query, sub_docs, role=role, temporal=qt, dedup=dedup)
+            for rc in sub_ranked:
+                rc.index = clean_orig[rc.index]
+            return sub_ranked
+
         # 1. BM25 retrieval
         bm25 = _bm25_scores(eff_query, texts)
         bm25_order = sorted(range(n), key=lambda i: bm25[i], reverse=True)
@@ -346,7 +399,11 @@ class HybridRanker:
             final_scores[i] = base + ev_adj + src_adj + t_delta + c_delta + lock_pen
 
             # Trust score in 0..1 reflects provenance + evidence + temporal validity + lock honesty
-            tr = 0.25 + 0.60 * ev.quality
+            tr = 0.25 + 0.65 * ev.quality
+            if ev.primary_hits >= 1 and not ev.is_listicle and not ev.is_affiliate:
+                tr = max(tr, 0.78)
+            if ev.is_listicle or ev.is_affiliate:
+                tr = min(tr, 0.34)
             if t_delta > 0.15:
                 tr = min(0.99, tr + 0.08)
             elif t_delta < -0.15:

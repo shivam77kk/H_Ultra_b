@@ -592,6 +592,28 @@ async def inspect_endpoint(req: InspectRequest):
     if err_resp is not None or analysis is None:
         return err_resp
 
+    if page is not None and page.locked:
+        # Honest locked reply: never surface "0 replies shown" / "Sign in to continue" as readable content slices!
+        resp = InspectResponse(outline=[], warnings=warnings)
+        payload = enforce_byte_cap_inspect(resp, settings.inspect_byte_cap)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        await recorder.record_event(
+            endpoint="/inspect",
+            request_data=req.model_dump(),
+            response_data=payload,
+            account_key=acct_key,
+            elapsed_ms=elapsed_ms,
+            status_code=200,
+            meta={
+                "full_page_tokens": analysis.full_text_tokens,
+                "outline_slice_tokens": 0,
+                "total_slices": 0,
+                "fetch_via": page.fetch_via,
+                "locked": True,
+            },
+        )
+        return JSONResponse(content=payload)
+
     qt = parse_query_temporal(req.query)
     top_idx = await asyncio.to_thread(
         ranker.rank_slices,
@@ -608,7 +630,7 @@ async def inspect_endpoint(req: InspectRequest):
     # Single-open completeness boosters (general rules — helps agents that only open outline[0]!):
     # (1) If query asks about legal/regulatory caps/rules & page has a multi-row transition Table summary -> put it FIRST!
     q_low_i = req.query.lower()
-    if re.search(r"\b(?:maximum|cap|limit|deposit|ordinance|statute|regulation|in\s+force|suspend|amend)\b", q_low_i):
+    if re.search(r"\b(?:maximum|caps?|limits?|deposits?|ordinances?|statutes?|regulations?|register|in\s+force|suspend|amend)\b", q_low_i):
         sum_hits = [
             i for i in ordered_idx
             if analysis.slices[i].kind == "table"
@@ -647,31 +669,58 @@ async def inspect_endpoint(req: InspectRequest):
                         cache.store_slice(page.final_url, acct_key, merged_sl)
                     ordered_idx = [0] + [i + 1 for i in ordered_idx]
 
-    # (3) Paired-target queries ("give X and Y..."): if top two matches are small table rows (<=80t each), synthesize combined slice at outline[0]!
+    # (3) Paired-target OR multi-entity table-row queries ("Japan Spain", "give X and Y"): combine top 2 distinct compact rows into outline[0]!
     from engine.constraints import parse_query_constraints as _pqc
     qc_i = _pqc(req.query)
+    paired_two: Optional[tuple[PageSlice, PageSlice, str]] = None
     if len(qc_i.paired_targets) == 2 and len(ordered_idx) >= 2:
         s0, s1 = analysis.slices[ordered_idx[0]], analysis.slices[ordered_idx[1]]
         if s0.kind == "table" and s1.kind == "table" and s0.tokens <= 80 and s1.tokens <= 80 and s0.slice_id != s1.slice_id:
-            comb_txt = f"{s0.content}\n\n{s1.content}"
-            comb_sid = _make_slice_id(analysis.final_url, "table", "paired-rows", comb_txt, 0)
-            if not any(s.slice_id == comb_sid for s in analysis.slices):
-                comb_sl = PageSlice(
-                    slice_id=comb_sid,
-                    kind="table",
-                    title=clip_chars(f"Paired rows: {qc_i.paired_targets[0][:24]} & {qc_i.paired_targets[1][:24]}", 110),
-                    content=comb_txt,
-                    tokens=estimate_tokens(comb_txt),
-                    heading="Paired table rows",
-                    provenance=s0.provenance,
-                    date=s0.date,
-                    raw_order=-4,
-                )
-                analysis.slices.insert(0, comb_sl)
-                cache.store_slice(req.url, acct_key, comb_sl)
-                if page and page.final_url != req.url:
-                    cache.store_slice(page.final_url, acct_key, comb_sl)
-                ordered_idx = [0] + [i + 1 for i in ordered_idx]
+            paired_two = (s0, s1, f"Paired rows: {qc_i.paired_targets[0][:24]} & {qc_i.paired_targets[1][:24]}")
+    if paired_two is None and len(ordered_idx) >= 2:
+        # Also detect two top compact table rows whose entity labels (e.g. "5 - Japan", "20 - Spain") BOTH appear in query!
+        q_ent_words = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", req.query)}
+        matched_rows: list[tuple[str, PageSlice]] = []
+        seen_ents: set[str] = set()
+        for idx_r in ordered_idx[:5]:
+            sr = analysis.slices[idx_r]
+            if sr.kind != "table" or sr.tokens > 65 or "table summary:" in sr.title.lower():
+                continue
+            m_ent = re.search(r"Table row:\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z][A-Za-z\s]{2,24}?)(?:\s*[‡*†(]|$)", sr.title)
+            if not m_ent:
+                continue
+            ent = m_ent.group(1).strip()
+            ent_l = ent.lower()
+            if ent_l in seen_ents:
+                continue
+            if any(w in q_ent_words for w in re.findall(r"[a-z]{3,}", ent_l)):
+                seen_ents.add(ent_l)
+                matched_rows.append((ent, sr))
+            if len(matched_rows) >= 2:
+                break
+        if len(matched_rows) == 2:
+            paired_two = (matched_rows[0][1], matched_rows[1][1], f"Paired rows: {matched_rows[0][0][:24]} & {matched_rows[1][0][:24]}")
+    if paired_two is not None:
+        s0, s1, p_title = paired_two
+        comb_txt = f"{s0.content}\n\n{s1.content}"
+        comb_sid = _make_slice_id(analysis.final_url, "table", "paired-rows", comb_txt, 0)
+        if not any(s.slice_id == comb_sid for s in analysis.slices):
+            comb_sl = PageSlice(
+                slice_id=comb_sid,
+                kind="table",
+                title=clip_chars(p_title, 110),
+                content=comb_txt,
+                tokens=estimate_tokens(comb_txt),
+                heading="Paired table rows",
+                provenance=s0.provenance,
+                date=s0.date,
+                raw_order=-4,
+            )
+            analysis.slices.insert(0, comb_sl)
+            cache.store_slice(req.url, acct_key, comb_sl)
+            if page and page.final_url != req.url:
+                cache.store_slice(page.final_url, acct_key, comb_sl)
+            ordered_idx = [0] + [i + 1 for i in ordered_idx]
 
     ordered_idx = ordered_idx[: settings.max_outline_slices]
     outline = [
