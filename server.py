@@ -489,6 +489,10 @@ async def _run_find_pipeline(
                 m_pr = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
                 if m_pr:
                     companion_q = f"{m_pr.group(1)} LTS release notes version history site:en.wikipedia.org OR official"
+            elif re.search(r"\b(20\d{2})\s+(canadian|united\s+states|u\.s\.)\s+census\b", req.query, re.I):
+                m_cn = re.search(r"\b(20\d{2})\s+(canadian|united\s+states|u\.s\.)\s+census\b", req.query, re.I)
+                if m_cn:
+                    companion_q = f"{m_cn.group(1)} {m_cn.group(2)} census population by province territory table wikipedia"
             if companion_q and time.monotonic() < deadline_at - 5.0:
                 main_res, comp_res = await asyncio.gather(
                     fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at),
@@ -1074,17 +1078,20 @@ async def open_endpoint(req: OpenRequest):
             merged_w.append(w)
 
     out_content = sl.content
+    out_date = sl.date
     if sl.kind == "section" and sl.heading:
         # Preserve heading release dates/versions (e.g. "go1.24.0 (released 2025-02-11)") when body omits them!
-        h_date = re.search(r"\b\d{4}-\d{2}-\d{2}\b", sl.heading)
-        if h_date and h_date.group(0) not in out_content[:180]:
-            out_content = f"{sl.heading}\n{out_content}"
+        h_date = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", sl.heading)
+        if h_date:
+            out_date = h_date.group(1)
+            if h_date.group(1) not in out_content[:180]:
+                out_content = f"{sl.heading}\n{out_content}"
 
     resp = OpenResponse(
         slice_id=sl.slice_id,
         kind=sl.kind,
         content=out_content,
-        date=sl.date,
+        date=out_date,
         warnings=merged_w,
     )
     payload = enforce_byte_cap_open(resp, settings.open_byte_cap)

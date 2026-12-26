@@ -240,7 +240,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo)\.|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf)\.|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench)", u):
                 return True
             # Drop non-English localized paths: 5-char (fr_fr, nl-nl) AND 2-char (/tw/, /fr/, /vi/, /ja/, /zh/, /ko/, /de/, /es/, /pt/, /ru/, /it/)!
             m_l = re.search(r"(?:^|/|\?|&)(?:hl=)?([a-z]{2}[-_][a-z]{2})(?:/|$|\?|&)", u)
@@ -479,7 +479,7 @@ class HybridRanker:
                     if re.search(r"/(?:limits|quotas|configuring)(?:/|$|\?|\.)", url_l):
                         src_adj += 1.10
                     if "/pricing" in url_l:
-                        src_adj -= 0.55
+                        src_adj -= 1.25
                     if re.search(r"^https?://(?:docs|developers)\.", url_l):
                         src_adj += 0.55
                 if re.search(r"(?:reddit\.com/|/blogs?/|medium\.com/|hashnode\.dev/|usage\.ai|preprice\.app|itechguides\.com)", url_l):
@@ -507,6 +507,10 @@ class HybridRanker:
                     src_adj -= 0.90
                 if re.search(r"/news/20\d{2}/?$", url_l) or re.search(r"/news-\d+_\d+_\d+\.html", url_l):
                     src_adj -= 1.20
+                if "/downloads/releases" in url_l:
+                    src_adj += 1.10
+                if re.search(r"^https?://ftp\.|github\.com/.*/wiki/|antonz\.org", url_l):
+                    src_adj -= 1.10
                 if "official" in q_low_d and "en.wikipedia.org" in url_l and not "lts" in q_low_d:
                     src_adj -= 0.65
                 if re.search(r"(?:versionlog\.com|devnewsletter\.com|mungomash\.com|releaserun\.com|cloud\.google\.com/appengine)", url_l):
@@ -533,6 +537,8 @@ class HybridRanker:
                     src_adj += 0.45
                 if m_cy and str(int(m_cy.group(1)) + 5) in t_low and "census" in t_low:
                     src_adj -= 0.25
+                if m_cy and re.search(rf"census[-_]?{int(m_cy.group(1)) + 5}|_{int(m_cy.group(1)) + 5}\.pdf", url_l):
+                    src_adj -= 1.80
             if re.search(r"(?:/wiki/|/prizes/|/assignments/|/biographical/)", url_l):
                 src_adj += 0.25
             if re.search(r"(?:/blog/|/obituaries/|/research-starters/|/tours-|/guided-tours/|physicstribune\.com|humansofhistory\.com|extime\.com|tours-in-paris\.com)", url_l) and not re.search(r"\b(?:blog|opinion)\b", q_low_d):
@@ -553,6 +559,8 @@ class HybridRanker:
                     src_adj += 0.58  # clean HTML majority opinion beats scanned OCR PDFs
                 elif re.search(r"(?:/ll/usrep/|/usrep\d+/)", url_l):
                     src_adj += 0.42
+                elif "educational-resources" in url_l:
+                    src_adj -= 0.65
             if re.search(r"(?:^https?://[^/]*\.github\.io/footnote/|/datasets/[^/]+/financebench|edgar-online\.com)", url_l):
                 src_adj -= 0.48
             if re.search(r"^https?://(?:developers|docs|reference|api)\.", url_l):
@@ -765,6 +773,10 @@ class HybridRanker:
                 base -= 1.80
             if r_low_sl:
                 if re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", r_low_sl):
+                    if re.search(r"(?:will\s+not\s+bill|^[1-9]\s+[a-z])", c_low_nav):
+                        base -= 1.40
+                    if sl.kind == "table" and re.search(r"\|.*(?:free|paid|requests|\$\s*\d)", c_low_nav):
+                        base += 2.20
                     if re.search(r"(?:\$\s*[\d.]+\s*(?:per|/|million|1m|gb|gib|vcpu|hour|second|month|request)|\bfree\s+(?:tier|requests|allocation)\b|\b\d[\d,]*\s*(?:gb-second|gib-second|vcpu-second)\b)", c_low_nav):
                         base += 2.20
                 elif re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", r_low_sl):

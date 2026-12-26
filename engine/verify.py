@@ -30,6 +30,7 @@ _HOLDING_RE = re.compile(
 _ARGUMENT_RE = re.compile(
     r"\b(?:argues?\s+that|contends?\s+that|asserts?\s+that|maintains?\s+that|submits?\s+that|"
     r"urges?\s+(?:us\s+)?that|claims?\s+that|insists?\s+that|position\s+is\s+that|"
+    r"the\s+(?:central|main|primary)\s+argument\s+was|"
     r"(?:petitioner|appellant|plaintiff|defendant|respondent|movant|counsel|brief|filing)\s+"
     r"(?:argues?|contends?|asserts?|claims?|alleges?|maintains?|submits?|relies?))\b",
     re.I,

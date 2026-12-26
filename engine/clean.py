@@ -50,6 +50,12 @@ def fast_strip_boilerplate(html: str) -> str:
         if tag == "form":
             continue
         for node in tree.css(tag):
+            if tag == "aside":
+                cls = str(node.attributes.get("class") or "").lower()
+                txt_head = (node.text(strip=True) or "")[:40].lower()
+                # Preserve RFC/MDN/spec <aside class="note"> callouts while still stripping sidebar asides!
+                if re.search(r"\b(?:note|rfc|warning|advisory|caution|tip|callout|important)\b", cls) or txt_head.startswith(("note:", "warning:", "caution:", "important:")):
+                    continue
             node.decompose()
 
     # Remove site-chrome header only if it does not hold the page's h1 and is NOT inside article/section/main/li
