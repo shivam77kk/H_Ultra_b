@@ -486,6 +486,34 @@ def test_v8_xml_registry_svg_logo_rfc_and_toc_row_demotion() -> None:
     assert "5,409" in pa_cf.slices[top_cf[0]].content
 
 
+def test_v82_www_dedup_edgar_suffix_pep_priority_and_initial_release() -> None:
+    """Regression V8.2: www. canonicalization, ibm _d2 date, PEP priority, .0 > .Z patch, youtube drop."""
+    from engine.cache import canonicalize_url
+    from engine.dates import extract_document_date
+
+    assert canonicalize_url("https://www.sec.gov/Archives/x.htm") == canonicalize_url("https://sec.gov/Archives/x.htm")
+    assert extract_document_date("<html></html>", url="https://sec.gov/Archives/edgar/data/51143/000005114324000012/ibm-20231231_d2.htm") == "2023-12-31"
+
+    r = HybridRanker()
+    docs_pep = [
+        {"url": "https://www.resumelens.org/blog/python/pep-695", "title": "PEP 695 blog", "text": "Python PEP 695 type alias runtime class"},
+        {"url": "https://peps.python.org/pep-0695/", "title": "PEP 695", "text": "Python PEP 695 type alias runtime class"},
+        {"url": "https://www.youtube.com/watch?v=abc", "title": "PEP 695 video", "text": "Python PEP 695 type alias"},
+    ]
+    ranked = r.rank_documents("accepted Python type parameter syntax PEP 695 runtime class", docs_pep)
+    assert all("youtube.com" not in docs_pep[x.index]["url"] for x in ranked)
+    assert "peps.python.org" in docs_pep[ranked[0].index]["url"]
+
+    html_rel = """<html><body><table><thead><tr><th>Release</th><th>Date</th></tr></thead><tbody>
+      <tr><td>Ruby 3.4.3</td><td>2025-04-14</td></tr>
+      <tr><td>Ruby 3.4.0</td><td>2024-12-25</td></tr>
+    </tbody></table></body></html>"""
+    pa_rel = analyze_page(html_rel, "https://example.org/releases/")
+    top_rel = r.rank_slices("newest Ruby 3.x initial stable series release x.y.0", pa_rel.slices, max_items=2)
+    assert "3.4.0" in pa_rel.slices[top_rel[0]].content
+
+
+
 
 
 

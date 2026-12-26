@@ -796,6 +796,9 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
                     h_clean = headers[i].strip().rstrip(":,")
                     if i == 0 and re.fullmatch(r"(?:at\s+)?(?:december|september|june|march|august|january)\s+\d{1,2}", h_clean, re.I):
                         h_clean = "Item"
+                    # Skip EDGAR duplicate row label echoed in col 1
+                    if keep_cols and i == 1 and val == keep_cols[0][1]:
+                        continue
                     p = f"{h_clean}={val}"
                     if p not in seen_pair:
                         seen_pair.add(p)

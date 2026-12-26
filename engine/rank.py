@@ -232,7 +232,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle)\.|baike\.baidu\.com)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo)\.|^https?://youtu\.be/|baike\.baidu\.com)", u):
                 return True
             m_l = re.search(r"/([a-z]{2}-[a-z]{2})(?:/|$|\?)", u)
             if m_l and m_l.group(1) not in {"en-us", "en-gb", "en-ca", "en-au"}:
@@ -363,8 +363,10 @@ class HybridRanker:
                     src_adj -= 0.45
             if re.search(r"(?:/@[a-z0-9_.-]+/|/reviews?(?:/|$|\?)|substack\.com)", url_l) and not re.search(r"\b(?:user\s+reviews?|customer\s+reviews?)\b", q_low_d):
                 src_adj -= 0.42
-            if re.search(r"(?:^https?://(?:docs|developers|reference|api)\.|/(?:pricing|quotas|limits|security(?:-model)?|securing)(?:/|$|\?))", url_l):
+            if re.search(r"(?:^https?://(?:docs|developers|reference|api|peps)\.|/(?:pricing|quotas|limits|security(?:-model)?|securing)(?:/|$|\?))", url_l):
                 src_adj += 0.35
+            if re.search(r"/pep-\d+(?:/|$|\?)", url_l) and "github.io" not in url_l and "readthedocs" not in url_l:
+                src_adj += 0.55
             if re.search(r"(?:/wiki/|/prizes/|/assignments/|/biographical/)", url_l):
                 src_adj += 0.25
             if re.search(r"(?:/blog/|/obituaries/|/research-starters/|/tours-|/guided-tours/)", url_l) and not re.search(r"\b(?:blog|opinion)\b", q_low_d):
@@ -609,14 +611,16 @@ class HybridRanker:
             t_delta, _ = temporal_score_adjustment(sl.content, sl.date, qt)
             base += t_delta
             # For "newest series / release" queries, prefer higher major.minor versions (excluding prereleases/patches if constrained)
-            if qt.wants_latest and qc.wants_initial_release:
+            if (qt.wants_latest or qc.wants_initial_release) and qc.wants_initial_release:
                 vi = extract_version_info(f"{sl.title} {sl.content[:120]}")
                 if vi is not None:
                     maj, mn, pat, is_pre = vi
-                    if is_pre and qc.exclude_prerelease:
-                        base -= 0.35
-                    elif pat > 0 and qc.exclude_patch:
-                        base -= 0.20
+                    if is_pre and (qc.exclude_prerelease or qc.wants_initial_release):
+                        base -= 0.45
+                    elif pat > 0 and (qc.exclude_patch or "initial" in q_low or "x.y.0" in q_low):
+                        base -= 0.45
+                    elif pat == 0 and not is_pre:
+                        base += 0.45 + min(0.30, maj * 0.03 + mn * 0.015)
                     else:
                         base += min(0.30, maj * 0.03 + mn * 0.015)
             # Boost holding/deciding sentences when query looks like a claim check
