@@ -913,6 +913,14 @@ class HybridRanker:
                     src_adj += 2.60
                 if re.search(r"/history-continued\.htm", url_l) and "dedicated" not in t_low:
                     src_adj -= 2.00
+            if re.search(r"\blaunch\s+year\b|\blaunched\b", q_low_d):
+                if re.search(r"\blaunched\s+(?:on\s+|in\s+)?[^.]{0,30}\b(?:19|20)\d{2}\b", t_low):
+                    # Ensure subject matches first non-stopword token (avoids "after Hubble (launched in 1990)")
+                    _subj_tok = next((w for w in tokenize_bm25(q_low_d) if len(w) >= 4 and w not in {"nasa", "space", "launch", "year", "mission", "history"}), "")
+                    if not _subj_tok or re.search(rf"\b{re.escape(_subj_tok)}\b.{{0,120}}\blaunched\s+(?:on\s+|in\s+)?[^.]{{0,30}}\b(?:19|20)\d{{2}}\b", t_low, re.S):
+                        src_adj += 2.80
+                elif re.search(r"science\.nasa\.gov/mission/", url_l):
+                    src_adj -= 2.20
             if re.search(r"\b(?:nobel|laureate|co-laureate|co-recipient)\b", q_low_d):
                 if not re.search(r"\b(?:nobel|laureate|prize)\b", f"{d.get('title','')} {d.get('text','')}".lower()):
                     src_adj -= 3.20

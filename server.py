@@ -1091,13 +1091,23 @@ async def _run_find_pipeline(
                     try:
                         import httpx as _hx_acl
                         _acl_ok = False
-                        async with _hx_acl.AsyncClient(
-                            follow_redirects=True,
-                            timeout=min(4.0, max(1.0, deadline_at - time.monotonic() - 0.8)),
-                            headers={"User-Agent": settings.http_user_agent},
-                        ) as _c_acl:
-                            _r_acl = await _c_acl.head(_cand_acl)
-                            _acl_ok = (_r_acl.status_code == 200)
+                        for _attempt_acl in range(2):
+                            if time.monotonic() >= deadline_at - 1.0:
+                                break
+                            try:
+                                async with _hx_acl.AsyncClient(
+                                    follow_redirects=True,
+                                    timeout=min(4.0, max(1.0, deadline_at - time.monotonic() - 0.7)),
+                                    headers={"User-Agent": settings.http_user_agent},
+                                ) as _c_acl:
+                                    _r_acl = await _c_acl.head(_cand_acl)
+                                    if _r_acl.status_code == 200:
+                                        _acl_ok = True
+                                        break
+                                    if _r_acl.status_code == 404:
+                                        break
+                            except Exception:  # noqa: BLE001
+                                continue
                         if _acl_ok:
                             seen_urls.add(_cu_acl)
                             _d_acl_new = _hit_to_doc(
@@ -1111,7 +1121,15 @@ async def _run_find_pipeline(
                             )
                             if not qt.wants_prior_edition:
                                 _d_acl_new["exact_release_match"] = True
-                            docs.insert(0, _d_acl_new)
+                            else:
+                                for _d_prev_acl in docs:
+                                    if f"/{_max_yr_acl}.{_venue_acl}.0.pdf" in str(_d_prev_acl.get("url", "")).lower():
+                                        _d_prev_acl["exact_release_match"] = True
+                                docs[:] = [
+                                    _dx for _dx in docs
+                                    if f"/{_max_yr_acl + 1}.{_venue_acl}.0.pdf" not in str(_dx.get("url", "")).lower()
+                                ]
+                            docs.insert(0, _d_acl_new) if not qt.wants_prior_edition else None
                     except Exception:  # noqa: BLE001
                         pass
 
