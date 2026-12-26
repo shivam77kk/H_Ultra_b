@@ -392,9 +392,26 @@ async def _run_find_pipeline(
                 fetcher.search_open_web(sq.query, max_results=5, deadline_at=deadline_at)
                 for sq in sub_qs[:3]
             ]
+            sub_pools: list[list[SearchHit]] = []
             for res in await asyncio.gather(*tasks, return_exceptions=True):
-                if isinstance(res, tuple):
-                    _add_hits(res[0])
+                if isinstance(res, tuple) and res[0]:
+                    sub_pools.append(res[0])
+            # Interleave sub-question hits ahead of tail main hits so fetch_targets NEVER drops Gemini sub-queries!
+            if sub_pools:
+                interleaved: list[SearchHit] = []
+                seen_i: set[str] = set()
+                all_pools = [*sub_pools, hits]
+                max_p = max(len(p) for p in all_pools)
+                for idx_p in range(max_p):
+                    for pool in all_pools:
+                        if idx_p < len(pool):
+                            cu = canonicalize_url(pool[idx_p].url)
+                            if cu and cu not in seen_i:
+                                seen_i.add(cu)
+                                interleaved.append(pool[idx_p])
+                hits = interleaved
+                seen_urls.clear()
+                seen_urls.update(seen_i)
 
     # Keep snapshot of raw search hits so a late timeout never returns []
     if partial_out is not None and hits:
@@ -411,8 +428,8 @@ async def _run_find_pipeline(
                 )
 
     # Fast snippet-first /find: rank search snippets immediately (zero PDF/Chromium stalls under 40x load!).
-    # Only do a tiny optional HTML peek (max 250 KiB, 2.5s cap) when hits lack snippets.
-    fetch_targets = hits[:12]
+    # Multi-hop keeps up to 24 interleaved candidates so every sub-question stays represented!
+    fetch_targets = hits[: (24 if multi else 12)]
     docs: list[dict[str, Any]] = []
     fetched_htmls: list[tuple[str, str]] = []
     used_partial = False

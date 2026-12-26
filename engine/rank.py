@@ -630,9 +630,12 @@ class HybridRanker:
                     base += 0.38
             if sl.kind == "section":
                 hl = f"{sl.title} {sl.heading}".lower()
-                if re.search(r"\b(?:references|bibliography|external\s+links|further\s+reading|see\s+also|notes\s+and\s+references)\b", hl):
+                if re.search(r"\b(?:references|bibliography|external\s+links|further\s+reading|see\s+also|notes\s+and\s+references|archives\s+by\s+month|recent\s+news)\b", hl):
                     if not re.search(r"\b(?:reference|bibliography|source|cite|citation)\b", q_low):
                         base -= 0.45
+                # Demote sidebar month-archive bullet lists ("- January 2025\n- February 2025...")
+                if len(re.findall(r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+20\d{2}\b", sl.content, re.I)) >= 4 and sl.tokens <= 90:
+                    base -= 0.55
                 if sl.tokens < 18 and not re.search(r"\b\d+\b", sl.content):
                     base -= 0.35
             if wants_chart and sl.kind == "chart":

@@ -120,7 +120,15 @@ def extract_claim(query: str) -> Optional[str]:
     m = re.search(r"\bclaim\s*[:\-]\s*(.+)", query, re.I)
     if m:
         return m.group(1).strip().strip('"“”')
-    return None
+    # Strip leading case name/citation ("Foo v. Bar, 347 U.S. 483 (1954) majority opinion") so fallback
+    # never rewards a case-title header fragment over the actual holding sentence!
+    cleaned = re.sub(
+        r"^.*?\b\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+(?:\s*\([^)]*\))?\s*(?:majority\s+opinion)?\s*",
+        "",
+        query,
+        flags=re.I,
+    ).strip(" :,-")
+    return cleaned if len(cleaned) >= 12 else None
 
 
 def classify_sentence_role(sentence: str, heading: str = "") -> SentenceRole:
@@ -231,7 +239,15 @@ def analyze_claim_support(
 
         for sent in split_sentences(text):
             sent = re.sub(r"([a-z])-\s+([a-z])", r"\1\2", sent)
-            if len(sent) > 650:
+            if len(sent) > 650 or len(sent.split()) < 9:
+                continue
+            # Reject ALL-CAPS case captions / OCR headers (e.g. "WEST VIRGINIA STATE BOARD OF EDUCATION ET AL. v.")
+            alpha_chars = [c for c in sent if c.isalpha()]
+            if alpha_chars and sum(1 for c in alpha_chars if c.isupper()) / len(alpha_chars) > 0.65:
+                continue
+            if re.search(r"\bet\s+al\.\s+v\.?\s*$", sent, re.I) or sent.rstrip().endswith(" v."):
+                continue
+            if not re.search(r"\b(?:is|are|was|were|be|been|hold|holds|held|conclude|concludes|concluded|must|shall|cannot|violat\w*|requir\w*|prescrib\w*|entitl\w*|deni\w*|grant\w*|has|have|does|did|will|would|may|can|warn\w*|protect\w*)\b", sent, re.I):
                 continue
             sr = classify_sentence_role(sent, heading)
             if in_separate and sr.role not in {"dissent"}:
@@ -240,7 +256,8 @@ def analyze_claim_support(
             if not stoks:
                 continue
             overlap = len(claim_toks & stoks) / max(1, len(claim_toks))
-            if overlap < 0.22:
+            is_strong_holding = bool(_STRONG_CONTRADICT_RE.search(sent))
+            if overlap < 0.22 and not (is_strong_holding and (not in_separate)):
                 continue
             # Prefer holdings/decisions in majority opinion heavily over syllabus/arguments/dissents!
             base_score = overlap * 0.65 + sr.priority * 0.45

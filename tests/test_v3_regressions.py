@@ -555,6 +555,36 @@ def test_v9_edgar_shift_align_underscore_locale_cjk_and_10q_title_filter() -> No
     assert "20230630" in docs_10q[res_10q[0].index]["url"]
 
 
+def test_v10_claim_header_rejection_and_month_archive_demotion() -> None:
+    """Regression V10: reject ALL-CAPS case captions in claim check, strip case citation fallback, demote month archives."""
+    from engine.verify import analyze_claim_support, extract_claim
+
+    c = extract_claim("West Virginia State Board of Education v. Barnette 319 U.S. 624 (1943) majority opinion compelled flag salute")
+    assert c and "barnette" not in c.lower() and "compelled flag salute" in c.lower()
+
+    v = analyze_claim_support(
+        "West Virginia State Board of Education v. Barnette 319 U.S. 624 (1943) majority opinion compelled flag salute",
+        [
+            ("Header", "WEST VIRGINIA STATE BOARD OF EDUCATION ET AL. v. BARNETTE."),
+            ("Majority Opinion", "If there is any fixed star in our constitutional constellation, it is that no official can prescribe what shall be orthodox in politics or force citizens to confess by word or act their faith therein."),
+        ],
+    )
+    assert "WEST VIRGINIA" not in v.deciding_sentence
+    assert "no official can prescribe" in v.deciding_sentence
+
+    r = HybridRanker()
+    html_arch = """<html><body>
+      <h2>Archives by Month</h2>
+      <ul><li>January 2025</li><li>February 2025</li><li>March 2025</li><li>April 2025</li><li>May 2025</li></ul>
+      <h2>Ruby 3.4.0 Released</h2>
+      <p>Ruby 3.4.0 was released on 2024-12-25 as the initial stable release of the 3.4 series.</p>
+    </body></html>"""
+    pa = analyze_page(html_arch, "https://example.org/news/2025/")
+    top = r.rank_slices("newest Ruby 3.x initial stable series release as of January 31 2025", pa.slices, max_items=2)
+    assert "3.4.0" in pa.slices[top[0]].content
+
+
+
 
 
 
