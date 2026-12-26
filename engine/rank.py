@@ -239,7 +239,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd)\.|^https?://youtu\.be/|baike\.baidu\.com)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki)\.|^https?://youtu\.be/|baike\.baidu\.com)", u):
                 return True
             # Prefer official English pages, drop underscore locales (fr_fr, zh_cn) too!
             m_l = re.search(r"(?:^|/|\?|&)(?:hl=)?([a-z]{2}[-_][a-z]{2})(?:/|$|\?|&)", u)
@@ -414,10 +414,15 @@ class HybridRanker:
             if re.search(r"\.(?:xml|csv)(?:\?|$)", url_l) and "iana.org/assignments" in url_l or (re.search(r"/assignments/[^/]+/[^/]+\.(?:xml|csv)", url_l)):
                 src_adj += 0.45
             # Penalize sibling cloud product paths (e.g. /workers-ai/ or /kv/ when asking about /workers/, /functions/ for Cloud Run)
-            if "workers" in q_low_d and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", url_l):
-                src_adj -= 0.45
+            if "workers" in q_low_d and "ai" not in q_low_d and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", url_l):
+                src_adj -= 0.85
             if "cloud run" in q_low_d and "/functions/" in url_l:
                 src_adj -= 0.45
+            if re.search(r"\b(?:lts\s+series|release\s+notes|initial\s+stable|minor\s+series|first\s+stable|x\.y\.0)\b", q_low_d):
+                if re.search(r"(?:/doc/devel/release|/downloads/releases|/releaselog/|/chronology|/download/(?:\?|$)|docs\.djangoproject\.com/en/\d)", url_l):
+                    src_adj += 0.72
+                if re.search(r"(?:versionlog\.com|devnewsletter\.com|mungomash\.com|releaserun\.com|cloud\.google\.com/appengine)", url_l):
+                    src_adj -= 0.65
             if re.search(r"/pep-\d+(?:/|$|\?)", url_l) and "github.io" not in url_l and "readthedocs" not in url_l and "pythondiscord" not in url_l:
                 src_adj += 0.55
             elif "pythondiscord" in url_l:

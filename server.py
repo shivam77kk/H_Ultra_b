@@ -187,13 +187,64 @@ async def _build_page_analysis(
         and (page.status_code in {400, 403})
     ):
         ext_txt = cache.public_extracts.get(canonicalize_url(url))
+        if not ext_txt and time.monotonic() < deadline_at - 3.0:
+            ext_txt = await fetcher.extract_public_url(url, deadline_at=deadline_at)
         if ext_txt and len(ext_txt.strip()) >= 80:
             import html as _html
-            ext_html = f"<html><body><h1>{_html.escape(url.rsplit('/', 1)[-1] or url)}</h1><p>" + "</p><p>".join(
-                _html.escape(p.strip()) for p in re.split(r"\n{2,}", ext_txt.strip()) if p.strip()
-            ) + "</p></body></html>"
+
+            # Convert Markdown tables inside extracted text into real HTML <table> nodes so rows slice cleanly!
+            blocks_html: list[str] = [f"<h1>{_html.escape(url.rsplit('/', 1)[-1] or url)}</h1>"]
+            lines_ext = ext_txt.splitlines()
+            li = 0
+            while li < len(lines_ext):
+                ln = lines_ext[li].strip()
+                if ln.startswith("|") and li + 1 < len(lines_ext) and re.match(r"^\|?[\s:\-|]+\|?$", lines_ext[li + 1].strip()) and "-" in lines_ext[li + 1]:
+                    hdr_cells = [c.strip() for c in ln.strip("|").split("|")]
+                    li += 2
+                    t_rows: list[list[str]] = []
+                    while li < len(lines_ext) and lines_ext[li].strip().startswith("|"):
+                        t_rows.append([c.strip() for c in lines_ext[li].strip().strip("|").split("|")])
+                        li += 1
+                    thead = "<tr>" + "".join(f"<th>{_html.escape(c)}</th>" for c in hdr_cells) + "</tr>"
+                    tbody = "".join("<tr>" + "".join(f"<td>{_html.escape(c)}</td>" for c in r) + "</tr>" for r in t_rows[:120])
+                    blocks_html.append(f"<table><thead>{thead}</thead><tbody>{tbody}</tbody></table>")
+                elif ln:
+                    if re.match(r"^#{1,4}\s+", ln):
+                        h_txt = re.sub(r"^#{1,4}\s+", "", ln)
+                        blocks_html.append(f"<h2>{_html.escape(h_txt)}</h2>")
+                    else:
+                        blocks_html.append(f"<p>{_html.escape(ln)}</p>")
+                    li += 1
+                else:
+                    li += 1
+            ext_html = "<html><body>" + "\n".join(blocks_html) + "</body></html>"
             ext_warn = [make_warning("other", f"Origin returned HTTP {page.status_code}; served from search-index extract.")]
             analysis = await asyncio.to_thread(analyze_page, ext_html, url, final_url=page.final_url, extra_warnings=ext_warn, query_as_of=parse_query_temporal(query).as_of)
+            # Run claim check on recovered public court opinions (e.g. Phillips v. AWH Corp.)!
+            if is_claim_check_query(query) and analysis.slices:
+                verdict = await asyncio.to_thread(
+                    analyze_claim_support,
+                    query,
+                    [(s.heading or s.title, s.content) for s in analysis.slices[:120]],
+                    ranker.rerank_pairs if ranker.ml_ready else None,
+                )
+                if verdict.is_claim_check and verdict.deciding_sentence:
+                    banner = verdict.format_banner()
+                    claim_sid = _make_slice_id(analysis.final_url, "section", "claim-decision", verdict.deciding_sentence, 0)
+                    analysis.slices.insert(
+                        0,
+                        PageSlice(
+                            slice_id=claim_sid,
+                            kind="section",
+                            title=clip_chars(f"[Decision: {verdict.stance.upper()}] {verdict.deciding_role.capitalize()} sentence", 110),
+                            content=banner,
+                            tokens=estimate_tokens(banner),
+                            heading="Claim verification",
+                            provenance="official-opinion",
+                            date=analysis.doc_date,
+                            raw_order=-1,
+                        ),
+                    )
             page.locked = False
             page.status_code = 200
             for sl in analysis.slices:
@@ -387,7 +438,7 @@ async def _run_find_pipeline(
             r_low = req.role.strip().lower()
             base_q_clean = re.sub(r"\b(?:cross-functional\s+)?(?:launch|production)\s+review\b", "", req.query, flags=re.I).strip() or req.query
             if re.search(r"\b(?:finance|billing|budget|cost|procurement|cfo)\b", r_low):
-                role_search_q = f"{base_q_clean} pricing billing"
+                role_search_q = f"{base_q_clean} pricing"
             elif re.search(r"\b(?:security|infosec|appsec|compliance|audit|ciso)\b", r_low):
                 role_search_q = f"{base_q_clean} security isolation compliance"
             elif re.search(r"\b(?:engineer|engineering|developer|backend|infra|sre|platform|architect)\b", r_low):

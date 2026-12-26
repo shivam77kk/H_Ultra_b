@@ -880,8 +880,10 @@ def analyze_page(
     # Strip Inline XBRL hidden headers/metadata and capture scale hint (millions/thousands)
     raw_html, ixbrl_scale = _strip_ixbrl_bloat(raw_html)
 
-    # Fast C-speed Lexbor path for giant HTML filings (> 1.2 MB) so 6–12 MB 10-Ks stay under ~2 s!
-    if len(raw_html) > 1_200_000 and "<table" in raw_html.lower():
+    # Fast C-speed table-only path strictly for giant SEC EDGAR / iXBRL filings (> 1.2 MB).
+    # Non-EDGAR large pages (RFC 9110/9111/9113, Wikipedia articles) keep FULL prose + tables!
+    is_edgar_filing = ("/archives/edgar/data/" in eff_url.lower()) or bool(ixbrl_scale)
+    if is_edgar_filing and len(raw_html) > 1_200_000 and "<table" in raw_html.lower():
         doc_date = extract_document_date(raw_html, url=eff_url)
         title = extract_title(raw_html, url=eff_url)
         fast_slices = _fast_large_html_slices(raw_html, eff_url, doc_date, ixbrl_scale, doc_title=title)

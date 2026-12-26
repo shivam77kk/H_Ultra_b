@@ -117,8 +117,11 @@ def detect_locked_or_empty(status_code: int, html: str) -> tuple[bool, str]:
         return True, f"HTTP {status_code} access restricted"
     if not html or not html.strip():
         return True, "empty response body"
-    # Don't apply HTML heuristics to pure JSON
-    if html.lstrip().startswith(("{", "[")) and "<html" not in html[:400].lower():
+    # Don't apply HTML lock heuristics to pure JSON or XML registries (e.g. IANA http-status-codes.xml)
+    head_strip = html.lstrip()
+    if (head_strip.startswith(("{", "[")) and "<html" not in head_strip[:400].lower()) or (
+        head_strip.startswith("<?xml") and "<html" not in head_strip[:400].lower() and status_code == 200
+    ):
         return False, ""
 
     low = html.lower()
@@ -704,6 +707,35 @@ class Fetcher:
             hits = _parse_index_links(page.body_text, page.final_url, query)
 
         return hits, warnings
+
+    async def extract_public_url(self, url: str, deadline_at: float) -> Optional[str]:
+        """Sanctioned Tavily /extract fallback for anonymous public 400/403 URLs (never auth/benchmark sites)."""
+        if not settings.tavily_api_key or "sites.hack.produck.dev" in url.lower():
+            return None
+        cached = self.cache.public_extracts.get(canonicalize_url(url))
+        if cached:
+            return cached
+        rem = max(2.0, min(6.5, deadline_at - time.monotonic() - 1.5))
+        if rem <= 1.5:
+            return None
+        try:
+            r = await self._client.post(
+                "https://api.tavily.com/extract",
+                json={"api_key": settings.tavily_api_key, "urls": [url]},
+                timeout=rem,
+            )
+            if r.status_code != 200:
+                return None
+            data = r.json()
+            for item in data.get("results") or []:
+                rc = item.get("raw_content") or ""
+                if isinstance(rc, str) and len(rc.strip()) >= 80:
+                    rc = rc[:120_000]
+                    self.cache.public_extracts.set(canonicalize_url(url), rc)
+                    return rc
+        except Exception:  # noqa: BLE001
+            return None
+        return None
 
     async def search_open_web(
         self,

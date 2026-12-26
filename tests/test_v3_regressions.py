@@ -704,6 +704,27 @@ async def test_v121_public_extract_fallback_only_for_anon_400_403(site_factory) 
     assert not any("Should never" in s.content for s in a401.slices)
 
 
+def test_v14_xml_not_locked_non_edgar_large_html_prose_and_release_priority() -> None:
+    """Regression V14: pure XML 200 never flagged locked, non-EDGAR >1.2MB keeps prose, release docs beat aggregators."""
+    from engine.fetch import detect_locked_or_empty
+
+    xml_body = '<?xml version="1.0" encoding="UTF-8"?><registry><title>HTTP Status Codes</title><record><value>421</value><description>Misdirected Request</description><note>Log in required to modify registry.</note></record></registry>'
+    assert detect_locked_or_empty(200, xml_body) == (False, "")
+
+    big_rfc = "<html><body><h2>7.7. Transform Proxy</h2><p>A proxy MUST NOT transform payloads marked with no-transform cache directive.</p><p>" + ("Filler RFC specification text. " * 45000) + "</p><table><tr><th>Field</th><th>Status</th></tr><tr><td>Proxy-Authenticate</td><td>permanent</td></tr></table></body></html>"
+    pa_rfc = analyze_page(big_rfc, "https://www.rfc-editor.org/rfc/rfc9110.html")
+    assert any("no-transform" in s.content for s in pa_rfc.slices)
+
+    r = HybridRanker()
+    docs_go = [
+        {"url": "https://docs.cloud.google.com/appengine/docs/standard/go", "title": "Go 1.23 App Engine", "text": "Go 1.23 release"},
+        {"url": "https://versionlog.com/go", "title": "Go versions", "text": "Go 1.24 release"},
+        {"url": "https://go.dev/doc/devel/release", "title": "Release History", "text": "Go 1.24.0 first stable feature series"},
+    ]
+    assert "go.dev/doc/devel/release" in docs_go[r.rank_documents("newest Go first stable feature series release notes", docs_go)[0].index]["url"]
+
+
+
 
 
 
