@@ -238,7 +238,7 @@ class HybridRanker:
             t = f"{d.get('title', '')} {d.get('text', '')[:400]}".lower()
             if d.get("blocked_host"):
                 return True
-            if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
+            if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|/video/|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
             if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf)\.|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench)", u):
                 return True
@@ -512,6 +512,8 @@ class HybridRanker:
                     src_adj -= 0.90
                 if re.search(r"/news/20\d{2}/?$", url_l) or re.search(r"/news-\d+_\d+_\d+\.html", url_l):
                     src_adj -= 1.20
+                if re.search(r"/(?:news|changes)\.html$", url_l):
+                    src_adj -= 0.90
                 if "/downloads/releases" in url_l:
                     src_adj += 1.10
                 if re.search(r"^https?://ftp\.|github\.com/.*/wiki/|antonz\.org", url_l):
@@ -790,8 +792,12 @@ class HybridRanker:
                         if re.search(r"\b(?:concurren\w*|timeout|memory|payload|execution|invocation|cpu|instance)\b", c_low_nav):
                             base += 0.80
                 elif re.search(r"\b(?:security|infosec|appsec|compliance|audit)\b", r_low_sl):
-                    if re.search(r"\b(?:isolation|isolate[sd]?|sandbox\w*|microvm|gvisor|firecracker|iam|vpc|encryption|tls|kms|multi-?tenant|boundary|least\s+privilege)\b", c_low_nav):
+                    if re.search(r"\b(?:early\s+design\s+decisions|defense-in-depth)\b", c_low_nav) and not re.search(r"\b(?:v8\s+isolate|microvm|gvisor|firecracker)\b", c_low_nav):
+                        base -= 1.00
+                    if re.search(r"\b(?:isolation|isolate[sd]?|sandbox\w*|microvm|gvisor|firecracker|iam|vpc|encryption|tls|kms|multi-?tenant|boundary|least\s+privilege)\b", f"{sl.title} {c_low_nav}".lower()):
                         base += 1.60
+                    if re.search(r"\b(?:isolation|isolate[sd]?|sandbox\w*)\b", sl.title, re.I):
+                        base += 1.40
             # On 10-K / balance-sheet lookups, strongly prefer rows whose column header includes the target FY (e.g. 2018 -> 12,645, not 2017-only footnote 12,672!)
             if target_fy_s and sl.kind == "table":
                 hdr_lines = sl.content.split("\n")[:3]
@@ -828,7 +834,9 @@ class HybridRanker:
                     r_name = re.sub(r"[^a-z0-9\s]", " ", m_row.group(1).lower()).strip()
                     q_norm = re.sub(r"[^a-z0-9\s]", " ", q_low)
                     if len(r_name) >= 6 and r_name in q_norm:
-                        base += 0.60
+                        base += 1.20
+                        if r_name in {"goodwill", "inventories", "deferred taxes", "deferred tax assets", "total assets", "total current assets"}:
+                            base += 0.80
                 # Demote tables whose headline explicitly cites a LATER census than requested
                 m_qc = re.search(r"\b(20\d{2})\s+(?:canadian|united\s+states|u\.s\.)\s+census\b", q_low)
                 if m_qc and f"{int(m_qc.group(1)) + 5} census" in c_low_s[:140]:

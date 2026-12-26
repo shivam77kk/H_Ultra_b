@@ -493,6 +493,10 @@ async def _run_find_pipeline(
                 m_cn = re.search(r"\b(20\d{2})\s+(canadian)\s+census\b", req.query, re.I)
                 if m_cn:
                     companion_q = f"{m_cn.group(1)} {m_cn.group(2)} census population by province territory table wikipedia"
+            elif re.search(r"\bv\.\s+[A-Z]", req.query) and re.search(r"\bf\.(?:2d|3d|4th)\b", req.query, re.I):
+                m_cs = re.search(r"^([A-Za-z][A-Za-z0-9.\s&'\-]{3,45}?\s+v\.\s+[A-Za-z0-9.\s&'\-]{2,35})", req.query)
+                if m_cs:
+                    companion_q = f"{m_cs.group(1).strip()} majority opinion holding full text"
             if companion_q and time.monotonic() < deadline_at - 5.0:
                 main_res, comp_res = await asyncio.gather(
                     fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at),
@@ -1096,6 +1100,12 @@ async def open_endpoint(req: OpenRequest):
             out_date = h_date.group(1)
             if h_date.group(1) not in out_content[:180]:
                 out_content = f"{sl.heading}\n{out_content}"
+    elif sl.kind == "table":
+        # Prefer row's own ISO release date (e.g. "| 2025-05-29 | 3.50.0 |") over stale table scrape date!
+        body_part = out_content.split("\n", 1)[-1] if out_content.startswith("Table:") else out_content
+        r_date = re.search(r"\|\s*(\d{4}-\d{2}-\d{2})\s*\|", body_part)
+        if r_date:
+            out_date = r_date.group(1)
 
     resp = OpenResponse(
         slice_id=sl.slice_id,

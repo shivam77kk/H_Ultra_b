@@ -23,6 +23,7 @@ from engine.models import Account, WarningItem, make_warning
 from engine.record import FlightRecorder
 
 logger = logging.getLogger(__name__)
+_provider_cooldown_until: dict[str, float] = {}
 
 _LOGIN_TEXT_RE = re.compile(
     r"\b(?:sign\s+in\s+to\s+(?:view|read|continue|see)|log\s+in\s+to\s+(?:view|read|continue|see)|"
@@ -735,6 +736,8 @@ class Fetcher:
         """Sanctioned Tavily /extract fallback for anonymous public 400/403 URLs (never auth/benchmark sites)."""
         if not settings.tavily_api_key or "sites.hack.produck.dev" in url.lower():
             return None
+        if time.monotonic() < _provider_cooldown_until.get("tavily", 0.0):
+            return None
         cached = self.cache.public_extracts.get(canonicalize_url(url))
         if cached:
             return cached
@@ -747,6 +750,10 @@ class Fetcher:
                 json={"api_key": settings.tavily_api_key, "urls": [url]},
                 timeout=rem,
             )
+            if r.status_code in {402, 429, 432}:
+                _provider_cooldown_until["tavily"] = time.monotonic() + 600.0
+                logger.warning("Tavily /extract HTTP %s; cooling down 600s", r.status_code)
+                return None
             if r.status_code != 200:
                 return None
             data = r.json()
@@ -886,7 +893,7 @@ class Fetcher:
             if settings.you_api_key:
                 coros.append(("you", _call_you()))
                 tried_in_fusion.add("you")
-            if settings.tavily_api_key:
+            if settings.tavily_api_key and time.monotonic() >= _provider_cooldown_until.get("tavily", 0.0):
                 coros.append(("tavily", _call_tavily()))
                 tried_in_fusion.add("tavily")
 
@@ -896,6 +903,9 @@ class Fetcher:
                 if isinstance(res, list) and res:
                     pools.append((name, res))
                 elif isinstance(res, Exception):
+                    if isinstance(res, httpx.HTTPStatusError) and res.response.status_code in {402, 429, 432}:
+                        _provider_cooldown_until[name] = time.monotonic() + 600.0
+                        logger.warning("Search backend '%s' HTTP %s; cooling down 600s", name, res.response.status_code)
                     warnings.append(make_warning("other", f"Search backend '{name}' unavailable: {type(res).__name__}"))
 
             if pools:
