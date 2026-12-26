@@ -815,7 +815,8 @@ async def inspect_endpoint(req: InspectRequest):
         scan_indices = list(ordered_idx[:6]) + [
             i for i, sl in enumerate(analysis.slices)
             if i not in ordered_idx[:6] and sl.kind == "table" and sl.raw_order >= 0 and sl.tokens <= 95
-        ][:120]
+        ][:400]
+        _generic_row_stop = frozenset({"total", "assets", "balance", "table", "year", "date", "name", "item", "million", "thousand", "other", "notes", "value", "summary", "group", "type", "code", "count"})
         for idx_r in scan_indices:
             sr = analysis.slices[idx_r]
             if sr.kind != "table" or sr.tokens > 95 or "table summary:" in sr.title.lower():
@@ -825,7 +826,7 @@ async def inspect_endpoint(req: InspectRequest):
                 continue
             ent = m_ent.group(1).strip()
             ent_l = ent.lower()
-            if ent_l in seen_ents or re.fullmatch(r"\d{1,4}", ent_l) and not re.search(rf"\b{re.escape(ent_l)}\b", q_low_m):
+            if ent_l in seen_ents or ent_l in _generic_row_stop or (re.fullmatch(r"\d{1,4}", ent_l) and not re.search(rf"\b{re.escape(ent_l)}\b", q_low_m)):
                 continue
             ent_toks = [w for w in re.findall(r"[a-z0-9\-]{3,}", ent_l)]
             hit_toks = sum(1 for w in ent_toks if w in q_ent_words)

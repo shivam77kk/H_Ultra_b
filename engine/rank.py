@@ -240,11 +240,13 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki)\.|^https?://youtu\.be/|baike\.baidu\.com)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius)\.|^https?://youtu\.be/|baike\.baidu\.com)", u):
                 return True
-            # Prefer official English pages, drop underscore locales (fr_fr, zh_cn) too!
+            # Drop non-English localized paths: 5-char (fr_fr, nl-nl) AND 2-char (/tw/, /fr/, /vi/, /ja/, /zh/, /ko/, /de/, /es/, /pt/, /ru/, /it/)!
             m_l = re.search(r"(?:^|/|\?|&)(?:hl=)?([a-z]{2}[-_][a-z]{2})(?:/|$|\?|&)", u)
             if m_l and m_l.group(1).replace("_", "-") not in {"en-us", "en-gb", "en-ca", "en-au"}:
+                return True
+            if re.search(r"^https?://[^/]+/(?:tw|cn|jp|ja|zh|ko|fr|de|es|pt|it|ru|vi|pl|nl|tr|ar|th|id|sv|da|fi|no|cs|uk|ro)(?:/|$|\?)", u):
                 return True
             # Drop predominantly non-ASCII/CJK/Cyrillic/Arabic pages when query is ASCII English
             if not re.search(r"[^\x00-\x7f]", query):
@@ -443,7 +445,7 @@ class HybridRanker:
             if "workers" in q_low_d and "ai" not in q_low_d and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", url_l):
                 src_adj -= 0.85
             if "cloud run" in q_low_d and "/functions/" in url_l:
-                src_adj -= 0.45
+                src_adj -= 0.95
             if re.search(r"\b(?:lts\s+series|release\s+notes|initial\s+stable|minor\s+series|first\s+stable|x\.y\.0)\b", q_low_d):
                 if re.search(r"(?:/doc/devel/release|/downloads/releases|/releaselog/|/chronology|/download/(?:\?|$)|docs\.djangoproject\.com/en/\d)", url_l):
                     src_adj += 0.72
@@ -757,11 +759,11 @@ class HybridRanker:
                 if vi is not None:
                     maj, mn, pat, is_pre = vi
                     if is_pre and (qc.exclude_prerelease or qc.wants_initial_release):
-                        base -= 0.45
+                        base -= 0.85
                     elif pat > 0 and (qc.exclude_patch or "initial" in q_low or "x.y.0" in q_low):
-                        base -= 0.45
+                        base -= 0.95
                     elif pat == 0 and not is_pre:
-                        base += 0.45 + min(0.30, maj * 0.03 + mn * 0.015)
+                        base += 0.95 + min(0.30, maj * 0.03 + mn * 0.015)
                     else:
                         base += min(0.30, maj * 0.03 + mn * 0.015)
             # Boost holding/deciding sentences when query looks like a claim check

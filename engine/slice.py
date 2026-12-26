@@ -927,7 +927,7 @@ def analyze_page(
                 x_title = _clean_cell_text(title_tag.get_text(" ", strip=True)) if title_tag else (url.rsplit("/", 1)[-1] or url)
                 up_tag = xml_soup.find("updated")
                 x_date = _clean_cell_text(up_tag.get_text(strip=True))[:10] if up_tag else None
-                for ri, rec in enumerate(recs[:250]):
+                for ri, rec in enumerate(recs[:500]):
                     fields: list[tuple[str, str]] = []
                     for child in rec.find_all(True, recursive=False):
                         ct = _clean_cell_text(child.get_text(" ", strip=True))
@@ -1156,6 +1156,8 @@ def analyze_page(
     body = soup.body or soup
     # Preserve short author/role/date labels inside forum posts (from <header>, .meta, <time>, etc.)
     for post_el in body.find_all(["article", "div", "li"]):
+        if post_el.decomposed or post_el.attrs is None:
+            continue
         p_cls = " ".join(post_el.get("class") or []) if isinstance(post_el.get("class"), list) else str(post_el.get("class") or "")
         if not re.search(r"\b(?:post|reply|comment|message)\b", p_cls, re.I) or len(p_cls) > 120:
             continue
@@ -1168,6 +1170,8 @@ def analyze_page(
             hdr_el.decompose()
         else:
             for child in post_el.find_all(["span", "div", "time", "strong", "b", "em"], recursive=True):
+                if child.decomposed or child.attrs is None:
+                    continue
                 c_cls = " ".join(child.get("class") or []) if isinstance(child.get("class"), list) else str(child.get("class") or "")
                 if child.name == "time" or re.search(r"\b(?:author|user|username|handle|role|badge|staff|meta|date|timestamp|byline)\b", c_cls, re.I):
                     bt = _clean_cell_text(child.get_text(" ", strip=True))
@@ -1181,6 +1185,8 @@ def analyze_page(
 
     block_tags = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "dt", "dd"}
     for el in body.find_all(list(block_tags)):
+        if el.decomposed or el.attrs is None:
+            continue
         # Skip nested block tags inside already-processed li/blockquote/pre
         if el.name in {"p", "li"} and el.find_parent(["blockquote", "pre"]):
             continue

@@ -802,6 +802,24 @@ async def test_v16_manthan_audit_fixes(site_factory) -> None:
     assert v_low.format_banner() == "Some sentence."
 
 
+def test_v17_bs4_decomposed_safe_two_char_locales_and_software_reviews_drop() -> None:
+    """Regression V17: nested header decomposition never crashes BS4; /tw/, /fr/, /vi/ locales & peerspot/g2/capterra dropped."""
+    html = """<html><body><article class="post"><header><div class="post-meta"><span>staff</span></div></header><p>Body text of reply.</p></article></body></html>"""
+    pa = analyze_page(html, "https://example.org/t/1")
+    assert any("Body text" in s.content for s in pa.slices)
+
+    r = HybridRanker()
+    docs = [
+        {"url": "https://aws.amazon.com/tw/lambda/pricing", "title": "Lambda pricing", "text": "AWS Lambda pricing"},
+        {"url": "https://www.ruby-lang.org/vi/downloads/releases/", "title": "Ruby releases", "text": "Ruby releases"},
+        {"url": "https://www.peerspot.com/product_reviews/aws-lambda-review-1", "title": "AWS Lambda reviews", "text": "AWS Lambda pricing limits"},
+        {"url": "https://aws.amazon.com/lambda/pricing/", "title": "AWS Lambda Pricing", "text": "AWS Lambda pricing free tier"},
+    ]
+    res = r.rank_documents("AWS Lambda launch review pricing", docs, role="finance")
+    assert len(res) == 1 and docs[res[0].index]["url"] == "https://aws.amazon.com/lambda/pricing/"
+
+
+
 
 
 
