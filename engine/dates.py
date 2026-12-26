@@ -28,7 +28,9 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9(\[])|\n+")
 _AS_OF_RE = re.compile(r"\b(?:as\s+of|on|in\s+force\s+on|effective\s+on|valid\s+on|at)\s+", re.I)
 _LATEST_RE = re.compile(r"\b(?:most\s+recent|newest|latest|current(?:ly)?|up[\s-]to[\s-]date|now|today)\b", re.I)
 _PRIOR_EDITION_RE = re.compile(
-    r"\b(?:edition\s+before|previous\s+edition|prior\s+edition|year\s+before|preceding\s+(?:edition|year)|before\s+that)\b",
+    r"\b(?:edition\s+before|previous\s+(?:edition|to\s+(?:the\s+)?(?:newest|latest))|"
+    r"prior\s+edition|year\s+before|preceding\s+(?:edition|year)|before\s+that|"
+    r"second\s+(?:newest|latest)|one\s+before\s+(?:the\s+)?(?:newest|latest))\b",
     re.I,
 )
 

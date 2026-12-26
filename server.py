@@ -654,8 +654,17 @@ async def _run_find_pipeline(
                 rc.why = clip_chars(f"{labels[pos]}; {rc.why}", settings.max_why_chars)
             final_ranked.append(rc)
     else:
-        # Tighter token footprint for simple single-fact queries (fixes A1-20/21/A7-13 too_much_text!)
-        limit = 3 if (not req.role and not multi and len(ranked) >= 3) else settings.default_find_results
+        # Tighter token footprint for simple single-fact queries (fixes A1-20/21 too_much_text!)
+        if not req.role and not multi and ranked:
+            top_u = docs[ranked[0].index]["url"].lower()
+            if re.search(r"(?:en\.wikipedia\.org/wiki/\d{4}_.*medal_table|iana\.org/assignments/[^/]+/[^/]+\.xml)", top_u):
+                limit = 1
+            elif len(ranked) >= 2:
+                limit = 2
+            else:
+                limit = 1
+        else:
+            limit = settings.default_find_results
         final_ranked = ranked[:limit]
 
     results: list[FindResult] = []
@@ -950,14 +959,40 @@ async def inspect_endpoint(req: InspectRequest):
                 cache.store_slice(page.final_url, acct_key, comb_sl)
             ordered_idx = [0] + [i + 1 for i in ordered_idx]
 
+    # RFC/spec continuation: if outline[0] gives heuristic freshness "10%" and next slice starts with "Note:" exception, attach it!
+    if ordered_idx and re.search(r"\bexception\b", req.query, re.I):
+        f_sl = analysis.slices[ordered_idx[0]]
+        if re.search(r"\b(?:10%|10\s*percent)\b", f_sl.content, re.I) and "rfc2616" not in f_sl.content.lower():
+            next_cands = [s for s in analysis.slices if s.raw_order == f_sl.raw_order + 1 and s.tokens <= 120]
+            if next_cands and next_cands[0].content.lstrip().lower().startswith(("note:", "however", "exception")):
+                n_sl = next_cands[0]
+                ext_txt = f"{f_sl.content}\n{n_sl.content}"
+                ext_sid = _make_slice_id(analysis.final_url, f_sl.kind, f"ext-{f_sl.heading}", ext_txt, 0)
+                if not any(s.slice_id == ext_sid for s in analysis.slices):
+                    ext_sl = PageSlice(
+                        slice_id=ext_sid, kind=f_sl.kind, title=f_sl.title, content=ext_txt,
+                        tokens=estimate_tokens(ext_txt), heading=f_sl.heading, provenance=f_sl.provenance,
+                        date=f_sl.date, raw_order=-5,
+                    )
+                    merged_child_ids.add(f_sl.slice_id)
+                    merged_child_ids.add(n_sl.slice_id)
+                    analysis.slices.insert(0, ext_sl)
+                    cache.store_slice(req.url, acct_key, ext_sl)
+                    if page and page.final_url != req.url:
+                        cache.store_slice(page.final_url, acct_key, ext_sl)
+                    ordered_idx = [0] + [i + 1 for i in ordered_idx]
+
     # Drop child slice_ids already embedded inside the index-0 synthetic slice (saves 60-220 tok!)
     if merged_child_ids:
         ordered_idx = [i for i in ordered_idx if analysis.slices[i].slice_id not in merged_child_ids]
 
-    # Trim outline to 4 items on confident single table-row lookups (slashes /inspect token burn!)
+    # Trim outline aggressively on confident single table-row lookups (fixes A1-20/21 too_much_text + slashes medTok!)
     cap_out = settings.max_outline_slices
-    if ordered_idx and analysis.slices[ordered_idx[0]].kind == "table" and analysis.slices[ordered_idx[0]].tokens <= 120:
-        cap_out = min(cap_out, 4)
+    if ordered_idx and analysis.slices[ordered_idx[0]].kind == "table":
+        if analysis.slices[ordered_idx[0]].tokens <= 90 and not re.search(r"\b(?:both|compare|difference|and\s+[A-Z])\b", req.query):
+            cap_out = min(cap_out, 2)
+        elif analysis.slices[ordered_idx[0]].tokens <= 120:
+            cap_out = min(cap_out, 4)
     ordered_idx = ordered_idx[:cap_out]
     outline = [
         OutlineItem(

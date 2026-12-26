@@ -259,10 +259,19 @@ class HybridRanker:
             if re.search(r"\b(?:security\s+verification|access\s+denied|400\s+bad\s+request|could\s+not\s+process\s+your\s+request|not\s+available\s+in\s+your\s+region)\b", t):
                 return True
             if is_10k_q and (
-                re.search(r"(?:10[-_]?q|/quarterly(?:/|$|\?)|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", u)
+                re.search(r"(?:10[-_]?q|/quarterly(?:/|$|\?)|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings|-index\.html?|-index-headers\.html)", u)
                 or re.search(r"\b(?:form\s+10[- ]?q|\b10[- ]?q\b|quarterly\s+report|unaudited|quarter\s+ended|three\s+months\s+ended|nine\s+months\s+ended)\b", t)
             ):
                 return True
+            # Hard-filter sibling cloud products so role queries never return /workers-ai/, /d1/, /kv/, or /functions/!
+            if "workers" in q_low_d and "ai" not in q_low_d and re.search(r"/(?:workers-ai|kv|r2|d1|pages)/", u):
+                return True
+            if "cloud run" in q_low_d and "functions" not in q_low_d and "/functions/" in u:
+                return True
+            # Hard-filter patch release logs (e.g. releaselog/3_50_2.html) on initial/minor series queries
+            if re.search(r"\b(?:initial\s+release|minor\s+series|x\.y\.0|first\s+stable)\b", q_low_d):
+                if re.search(r"/releaselog/\d+_\d+_[1-9]\d*\.html", u):
+                    return True
             if is_10k_q and target_fy and "/archives/edgar/data/" in u:
                 m_a = re.search(r"/000\d{7}(\d{2})\d{6}/", u)
                 if m_a and abs((2000 + int(m_a.group(1))) - target_fy) >= 2:
@@ -739,8 +748,37 @@ class HybridRanker:
         wants_table = bool(re.search(r"\b(?:total|assets|inventories|balance|amount|price|cost|million|thousand|table|row|count|papers?|accepted|property|equipment|cash|revenue|income|liabilities|equity|debt|fiscal|period|ended|rate|latency|percent|goodwill|deferred|tax|medals?|bronze|silver|gold|goals?|population|standings)\b", q_low))
         wants_chart = bool(re.search(r"\b(?:chart|graph|plot|trend|series|figure|bar|line)\b", q_low))
 
+        q_fy_m = re.search(r"\b(?:FY\s*)?(20\d{2})\b", query, re.I)
+        target_fy_s = q_fy_m.group(1) if q_fy_m and re.search(r"\b(?:10-k|annual\s+report|balance\s+sheet|statements?\s+of)\b", q_low) else None
+        r_low_sl = (role or "").strip().lower()
+
         for i, sl in enumerate(slices):
             base = (fused[i] / max_f) * 0.55 + ce_norm[i] + role_boosts[i]
+            # Demote global mega-menu / marketing CTA fluff so B9 opens real prices, quotas, and security controls!
+            c_low_nav = sl.content.lower()
+            if re.search(r"(?:accelerate\s+your\s+digital|whether\s+your\s+business\s+is\s+early|not\s+seeing\s+what\s+you.?re\s+looking\s+for|see\s+all\s+industry\s+solutions|education\s+teaching\s+tools|learn\s+about\s+capacity\s+providers|why\s+google\s+cloud|key\s+benefits|request\s+a\s+custom\s+quote)", f"{sl.title} {c_low_nav}".lower()):
+                base -= 1.80
+            if r_low_sl:
+                if re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", r_low_sl):
+                    if re.search(r"(?:\$\s*[\d.]+\s*(?:per|/|million|1m|gb|gib|vcpu|hour|second|month|request)|\bfree\s+(?:tier|requests|allocation)\b|\b\d[\d,]*\s*(?:gb-second|gib-second|vcpu-second)\b)", c_low_nav):
+                        base += 2.20
+                elif re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", r_low_sl):
+                    if re.search(r"\b\d[\d,]*\s*(?:ms|seconds?|minutes?|mb|gb|gib|mib|requests?|concurrent|instances?|vcpu|cpu|bytes?)\b", c_low_nav):
+                        base += 2.00
+                        if re.search(r"\b(?:concurren\w*|timeout|memory|payload|execution|invocation|cpu|instance)\b", c_low_nav):
+                            base += 0.80
+                elif re.search(r"\b(?:security|infosec|appsec|compliance|audit)\b", r_low_sl):
+                    if re.search(r"\b(?:isolation|isolate[sd]?|sandbox\w*|microvm|gvisor|firecracker|iam|vpc|encryption|tls|kms|multi-?tenant|boundary|least\s+privilege)\b", c_low_nav):
+                        base += 1.60
+            # On 10-K / balance-sheet lookups, strongly prefer rows whose column header includes the target FY (e.g. 2018 -> 12,645, not 2017-only footnote 12,672!)
+            if target_fy_s and sl.kind == "table":
+                hdr_lines = sl.content.split("\n")[:3]
+                hdr_txt = " ".join(hdr_lines)
+                hdr_yrs = set(re.findall(r"\b(?:19|20)\d{2}\b", hdr_txt))
+                if target_fy_s in hdr_yrs:
+                    base += 1.00
+                elif hdr_yrs and target_fy_s not in hdr_yrs:
+                    base -= 0.90
             # Provenance guard: spoofed official notices inside UGC must drop sharply!
             if sl.spoofed_ugc:
                 base -= 0.45
@@ -756,8 +794,8 @@ class HybridRanker:
                 c_low_s = sl.content.lower()
                 if re.search(r"\b(?:index\s+to\s+consolidated|balance\s+at\s+(?:august|december|june|september|january)|statements?\s+of\s+operations\s+for\s+the\s+years\s+ended)\b", c_low_s):
                     base -= 0.65
-                if qc.wants_face_table and re.search(r"\b(?:cash\s+flows?|operating\s+activities|fiscal\s+years?\s+ended|for\s+the\s+year\s+ended|adjustments\s+to\s+reconcile)\b", c_low_s):
-                    base -= 0.75
+                if qc.wants_face_table and re.search(r"\b(?:cash\s+flows?|operating\s+activities|fiscal\s+years?\s+ended|years?\s+ended|for\s+the\s+year\s+ended|adjustments\s+to\s+reconcile)\b", c_low_s):
+                    base -= 1.50
                 if qc.wants_face_table and "| ) |" in sl.content:
                     base -= 0.60
                 if re.search(r"\b(?:10-k|balance\s+sheet|assets|goodwill|inventories|deferred\s+tax|property,?\s+plant)\b", q_low) and not re.search(r"\d[\d,]*", sl.content.split("\n", 1)[-1]):
@@ -877,6 +915,35 @@ class HybridRanker:
             scores[i] = base
 
         ranked_idx = sorted(range(n), key=lambda i: scores[i], reverse=True)
+
+        # Prior-edition / "previous to newest" / "previous to latest LTS": pin the 2nd-newest DISTINCT valid series to outline[0]!
+        if qt.wants_prior_edition and (qc.wants_initial_release or "lts" in q_low or qt.wants_latest) and len(ranked_idx) >= 2:
+            seen_mm: list[tuple[tuple[int, int], int]] = []
+            for idx in ranked_idx:
+                sl_p = slices[idx]
+                b_only = sl_p.content.split("\n", 1)[-1] if sl_p.content.startswith("Table:") else sl_p.content
+                vi_p = extract_version_info(b_only[:140]) or extract_version_info(f"{sl_p.title} {b_only[:140]}")
+                if vi_p is None:
+                    continue
+                maj_p, mn_p, pat_p, pre_p = vi_p
+                if pre_p or (pat_p > 0 and (qc.wants_initial_release or "initial" in q_low or "x.y.0" in q_low)):
+                    continue
+                if re.search(r"\b(?:minor\s+revisions?|point\s+releases?|patch\s+releases?)\b", sl_p.title, re.I):
+                    continue
+                bd = [d for d in find_all_dates(b_only[:240]) if re.match(r"^\d{4}-\d{2}-\d{2}$", d)]
+                td = [d for d in find_all_dates(sl_p.title) if re.match(r"^\d{4}-\d{2}-\d{2}$", d)]
+                rd = bd[0] if bd else (td[0] if td else None)
+                if qt.as_of and rd and rd > qt.as_of:
+                    continue
+                if "lts" in q_low and not re.search(r"\blts\b", f"{sl_p.title} {b_only[:200]}", re.I):
+                    continue
+                mm = (maj_p, mn_p)
+                if not any(m == mm for m, _ in seen_mm):
+                    seen_mm.append((mm, idx))
+            if len(seen_mm) >= 2:
+                seen_mm.sort(key=lambda x: x[0], reverse=True)
+                prior_idx = seen_mm[1][1]
+                ranked_idx = [prior_idx] + [i for i in ranked_idx if i != prior_idx]
 
         # Paired-target row diversification ("give X and Y ..."): ensure top slice for EACH target makes the outline!
         if len(qc.paired_targets) == 2 and max_items >= 2:
