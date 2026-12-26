@@ -327,17 +327,6 @@ async def _build_page_analysis(
 
     qt = parse_query_temporal(query)
     cache_key = (acct_key, canonicalize_url(url), role or "", qt.as_of or "")
-    _slice_q = query
-    if role and role.strip():
-        _r_l = role.strip().lower()
-        if re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", _r_l):
-            _slice_q = f"{query} pricing free tier request-based vcpu gib gb-second million requests"
-        elif re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", _r_l):
-            _slice_q = f"{query} limits quotas memory cpu timeout concurrency"
-        elif re.search(r"\b(?:security|infosec|appsec|compliance|audit)\b", _r_l):
-            _slice_q = f"{query} security isolation microvm firecracker gvisor v8 isolate kms encryption"
-        else:
-            _slice_q = f"{query} {role.strip()}"
     analysis: Optional[PageAnalysis] = cache.pages.get(cache_key)
     if analysis is None:
         analysis = await asyncio.to_thread(
@@ -349,7 +338,7 @@ async def _build_page_analysis(
             extra_json_payloads=page.extra_json,
             extra_warnings=page.warnings,
             query_as_of=qt.as_of,
-            query=_slice_q,
+            query=query,
             raw_bytes=page.raw_bytes,
         )
         if not settings.replay_dir:
@@ -530,11 +519,11 @@ async def _run_find_pipeline(
                 for cand_s in _role_lex.get(rt, ()):
                     if cand_s not in syns and cand_s not in req.query.lower() and cand_s not in req.role.lower():
                         syns.append(cand_s)
-                    if len(syns) >= 2:
+                    if len(syns) >= 3:
                         break
-                if len(syns) >= 2:
+                if len(syns) >= 3:
                     break
-            for syn in syns[:2]:
+            for syn in syns[:3]:
                 if syn not in req.query.lower() and syn not in req.role.lower():
                     search_tasks.append(
                         fetcher.search_source_url(
@@ -708,7 +697,7 @@ async def _run_find_pipeline(
 
     # Fast snippet-first /find: rank search snippets immediately (zero PDF/Chromium stalls under 40x load!).
     # Multi-hop keeps up to 24 interleaved candidates so every sub-question stays represented!
-    fetch_targets = hits[: (24 if (multi or (req.role and req.role.strip())) else 12)]
+    fetch_targets = hits[: (24 if multi else 12)]
     docs: list[dict[str, Any]] = []
     fetched_htmls: list[tuple[str, str]] = []
     used_partial = False
@@ -888,8 +877,7 @@ async def _run_find_pipeline(
             ]
             # Replace duplicated Go block safely (no duplicate insertion)
             already_pick = any(
-                "readthedocs.io/" not in d_l.get("url", "").lower()
-                and re.search(rf"(?:/releases/{re.escape(pick_ver)}(?:/|$)|^https?://go\.dev/(?:blog|doc)/go{re.escape(pick_ver)}(?:/|$))", d_l.get("url", ""), re.I)
+                re.search(rf"(?:/releases/{re.escape(pick_ver)}(?:/|$)|^https?://go\.dev/(?:blog|doc)/go{re.escape(pick_ver)}(?:/|$))", d_l.get("url", ""), re.I)
                 for d_l in docs
             )
             if not already_pick and eol_slug == "go":
@@ -912,8 +900,7 @@ async def _run_find_pipeline(
                     already_pick = True
             if not already_pick:
                 for d_l in list(docs):
-                    _u_dl = d_l.get("url", "").lower()
-                    if "/downloads/" in _u_dl or "readthedocs.io/" in _u_dl:
+                    if "/downloads/" in d_l.get("url", "").lower():
                         continue
                     m_sib = re.match(r"^(https?://[^/]+(?:/[^/]+)*?/releases/)(?:\d+\.\d+/?)?$", d_l.get("url", ""))
                     if m_sib:
@@ -1043,7 +1030,7 @@ async def _run_find_pipeline(
         found_person = ""
         for d_ns in docs[:10]:
             m_np = re.search(
-                r"\b(?:named\s+(?:after|for)|designed\s+by\s+(?:his|her|their)\s+(?:father|mother|grandfather),?)\s+(?:the\s+(?:[a-z]+\s+){0,2})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
+                r"\bnamed\s+(?:after|for)\s+(?:the\s+(?:[a-z]+\s+){0,2})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
                 f"{d_ns.get('title','')} {d_ns.get('text','')}",
             )
             if m_np and m_np.group(1).lower() not in {"british columbia", "new york", "united states", "north america"}:
@@ -1058,19 +1045,6 @@ async def _run_find_pipeline(
         if found_person:
             m_rw = re.search(r"\b(explorer|architect|engineer|inventor|founder|scientist|astrophysicist|physicist|chemist)\b", req.query, re.I)
             rw_s = f" {m_rw.group(1).lower()}" if m_rw else ""
-            # Filter out same-surname wrong-first-name biographies (e.g. Sivaramakrishna vs Subrahmanyan Chandrasekhar)
-            fp_parts = [p.lower() for p in re.findall(r"[A-Za-z]{3,}", found_person)]
-            if len(fp_parts) >= 2:
-                fp_first5, fp_last = fp_parts[0][:5], fp_parts[-1]
-                docs[:] = [
-                    d_fp for d_fp in docs
-                    if not (
-                        fp_last in f"{d_fp.get('url','')} {d_fp.get('title','')}".lower()
-                        and re.search(r"(?:wikipedia\.org/wiki/|/biography/)", str(d_fp.get("url", "")).lower())
-                        and re.search(r"(?:\bborn\b|\b1[5-9]\d{2}\s*[–\-])", str(d_fp.get("text", ""))[:220], re.I)
-                        and fp_first5 not in f"{d_fp.get('url','')} {d_fp.get('title','')} {d_fp.get('text','')[:220]}".lower()
-                    )
-                ]
             ns_hits, _, _ = await fetcher.search_open_web(f"{found_person}{rw_s} born biography site:en.wikipedia.org", max_results=3, deadline_at=min(deadline_at - 2.0, time.monotonic() + 3.0))
             for nh in ns_hits:
                 cu_nh = canonicalize_url(nh.url)
@@ -1173,8 +1147,6 @@ async def _run_find_pipeline(
                         want_gender = "male" if re.search(r"\b(?:male|husband|son-in-law)\b", q_low_nb) else ("female" if re.search(r"\b(?:woman|female|daughter|wife|mother)\b", q_low_nb) else "")
                         m_cb_nb = re.search(r"\b([a-z]{3,18})[- ]born\b|\bborn\s+(?:in|at)\s+([a-z]{3,18})\b", q_low_nb)
                         want_city_nb = (m_cb_nb.group(1) or m_cb_nb.group(2)).lower() if m_cb_nb else ""
-                        matched_any_city = False
-                        parsed_laurs = []
                         for lp in l_pages:
                             if isinstance(lp, BaseException) or lp.error or lp.status_code != 200 or not lp.body_text:
                                 continue
@@ -1219,19 +1191,14 @@ async def _run_find_pipeline(
                             is_match = False
                             if want_gender and gen_l == want_gender:
                                 is_match = True
-                            if want_city_nb and (want_city_nb in b_loc.lower() or (want_city_nb[:4] in b_country.lower() and len(want_city_nb) >= 5)):
+                            if want_city_nb and want_city_nb in b_loc.lower():
                                 is_match = True
                             if not want_city_nb and b_city and b_city.lower() in q_low_nb:
                                 is_match = True
-                            if is_match:
-                                matched_any_city = True
-                            parsed_laurs.append((name_l, gen_l, b_date, b_loc, slug_match, is_match))
-                        # Only apply True/False penalty when at least one laureate matched (never falsely penalize all 3 on demonyms!)
-                        for name_l, gen_l, b_date, b_loc, slug_match, is_match in parsed_laurs:
                             for d_tag in docs:
                                 u_tag = str(d_tag.get("url", "")).lower()
                                 if f"/{yr_pk}/" in u_tag and slug_match and f"/{slug_match}/" in u_tag:
-                                    if matched_any_city:
+                                    if want_gender or want_city_nb or (b_city and b_city.lower() in q_low_nb):
                                         d_tag["nobel_api_match"] = True if is_match else False
                                     if b_date:
                                         d_tag["text"] = f"{d_tag.get('text', '')} Born: {b_date}, {b_loc} ({gen_l})".strip()
@@ -1247,110 +1214,6 @@ async def _run_find_pipeline(
                                         docs.insert(0, d_inj)
             except Exception:  # noqa: BLE001
                 pass
-
-    # General 2-hop federal appellate docket-number resolver (fixes citing-opinion collision on ANY unseen case!):
-    # When query cites "Party A v. Party B, <vol> F.<ed> <page>", extract docket NN-NNNN from snippets (Justia/FindLaw/CaseMine),
-    # fetch the exact docket PDF from govinfo.gov or cafc.uscourts.gov, AND verify Party A + Party B appear in the page-1 caption!
-    if (
-        not req.source
-        and re.search(r"\b([A-Z][A-Za-z]{3,})\s+v\.\s+([A-Z][A-Za-z]{2,})", req.query)
-        and re.search(r"\b\d+\s+F\.(?:2d|3d|4th)\s+\d+\b", req.query, re.I)
-        and time.monotonic() < deadline_at - 2.0
-    ):
-        m_pv = re.search(r"\b([A-Z][A-Za-z]{3,})\s+v\.\s+([A-Z][A-Za-z]{2,})", req.query)
-        pa_l, pb_l = m_pv.group(1).lower(), m_pv.group(2).lower()
-        dockets: list[str] = []
-        for d_dk in docs:
-            blob_dk = f"{d_dk.get('url','')} {d_dk.get('title','')} {d_dk.get('text','')}"
-            if pa_l in blob_dk.lower() and pb_l in blob_dk.lower():
-                for m_num in re.findall(r"\b(\d{2}-\d{3,5})\b", blob_dk):
-                    if not re.match(r"^\d{2}-(?:19|20)\d{2}$", m_num) and m_num not in dockets:
-                        dockets.append(m_num)
-        # Always augment dockets with a targeted case+citation lookup so citing-opinion dockets never crowd out the real case!
-        if time.monotonic() < deadline_at - 2.5:
-            m_cit_d = re.search(r"(\d+\s+F\.(?:2d|3d|4th)\s+\d+)", req.query, re.I)
-            if m_cit_d:
-                dk_hits, _, _ = await fetcher.search_open_web(f'"{m_pv.group(1)} v. {m_pv.group(2)}" "{m_cit_d.group(1)}"', max_results=10, deadline_at=min(deadline_at - 1.8, time.monotonic() + 2.8))
-                for dh in dk_hits:
-                    b_dh = f"{dh.url} {dh.title} {dh.snippet}".lower()
-                    if pa_l in b_dh and pb_l in b_dh:
-                        for m_num in re.findall(r"\b(\d{2}-\d{3,5})\b", f"{dh.url} {dh.title} {dh.snippet}"):
-                            if not re.match(r"^\d{2}-(?:19|20)\d{2}$", m_num):
-                                if m_num in dockets:
-                                    dockets.remove(m_num)
-                                dockets.insert(0, m_num)  # prioritize exact case+citation docket ahead of citing opinions!
-        # Also test official CAFC PDFs in parallel (0.5s total) verifying page-1 caption "Party A v. Party B"
-        is_fedcir = bool(re.search(r"fed\.\s*cir\.", req.query, re.I))
-        verified_pdf_hits: list[dict[str, Any]] = []
-        cand_list_dk: list[tuple[str, str]] = []
-        seen_cp: set[str] = set()
-        for dk in dockets[:6]:
-            if is_fedcir:
-                u_ca = f"https://www.cafc.uscourts.gov/opinions-orders/{dk}.pdf"
-                if u_ca not in seen_cp:
-                    seen_cp.add(u_ca)
-                    cand_list_dk.append((dk, u_ca))
-        if is_fedcir:
-            for d_ex in docs:
-                u_ex = str(d_ex.get("url", ""))
-                if "cafc.uscourts.gov/" in u_ex.lower() and u_ex.lower().endswith(".pdf") and u_ex not in seen_cp:
-                    seen_cp.add(u_ex)
-                    m_d_ex = re.search(r"/(\d{2}-\d{3,5})\.pdf", u_ex)
-                    cand_list_dk.append((m_d_ex.group(1) if m_d_ex else "", u_ex))
-        if cand_list_dk and time.monotonic() < deadline_at - 1.0:
-            dk_pages = await asyncio.gather(
-                *[fetcher.fetch(cp, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.5)) for _, cp in cand_list_dk[:6]],
-                return_exceptions=True,
-            )
-            for (dk, cp), pg_cp in zip(cand_list_dk[:6], dk_pages):
-                if isinstance(pg_cp, BaseException) or pg_cp.error or pg_cp.status_code != 200 or not pg_cp.raw_bytes:
-                    continue
-                try:
-                    import pymupdf as _pm_cp
-                    doc_cp = _pm_cp.open(stream=pg_cp.raw_bytes, filetype="pdf")
-                    p1 = (doc_cp[0].get_text("text") or "")[:1800].lower()
-                    doc_cp.close()
-                    if re.search(rf"\b{re.escape(pa_l)}\b.{{0,120}}\bv\.\s*.{{0,120}}\b{re.escape(pb_l)}\b", p1, re.S):
-                        d_v = _hit_to_doc(SearchHit(url=cp, title=f"{m_pv.group(1)} v. {m_pv.group(2)} ({dk})", snippet=f"Official opinion caption verified {m_pv.group(1)} v. {m_pv.group(2)} {dk}", source="docket_verified"))
-                        d_v["docket_verified"] = True
-                        verified_pdf_hits.append(d_v)
-                        break
-                except Exception:  # noqa: BLE001
-                    continue
-        if not verified_pdf_hits:
-            for dk in dockets[:3]:
-                if time.monotonic() >= deadline_at - 1.2:
-                    break
-                dk_q = f'"{m_pv.group(1)}" "{dk}" site:govinfo.gov'
-                g_hits, _, _ = await fetcher.search_open_web(dk_q, max_results=3, deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5))
-                for gh in g_hits:
-                    if gh.url.lower().endswith(".pdf") and "uscourts" in gh.url.lower():
-                        pg_cp = await fetcher.fetch(gh.url, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.2))
-                        if pg_cp.error or pg_cp.status_code != 200 or not pg_cp.raw_bytes:
-                            continue
-                        try:
-                            import pymupdf as _pm_cp
-                            doc_cp = _pm_cp.open(stream=pg_cp.raw_bytes, filetype="pdf")
-                            p1 = (doc_cp[0].get_text("text") or "")[:1800].lower()
-                            doc_cp.close()
-                            if re.search(rf"\b{re.escape(pa_l)}\b.{{0,120}}\bv\.\s*.{{0,120}}\b{re.escape(pb_l)}\b", p1, re.S):
-                                d_v = _hit_to_doc(SearchHit(url=gh.url, title=f"{m_pv.group(1)} v. {m_pv.group(2)} ({dk})", snippet=f"Official opinion caption verified {m_pv.group(1)} v. {m_pv.group(2)} {dk}", source="docket_verified"))
-                                d_v["docket_verified"] = True
-                                verified_pdf_hits.append(d_v)
-                                break
-                        except Exception:  # noqa: BLE001
-                            continue
-                if verified_pdf_hits:
-                    break
-        if verified_pdf_hits:
-            # Prepend verified official PDF while keeping top 2 alternative official/legal URLs (never wipe docs to len 1!)
-            v_urls = {canonicalize_url(dv["url"]) for dv in verified_pdf_hits}
-            alt_legal = [
-                d_alt for d_alt in docs
-                if canonicalize_url(str(d_alt.get("url", ""))) not in v_urls
-                and re.search(r"(?:uscourts\.gov|govinfo\.gov|courtlistener\.com|caselaw\.findlaw\.com|law\.justia\.com|app\.midpage\.ai)", str(d_alt.get("url", "")).lower())
-            ][:2]
-            docs[:] = verified_pdf_hits + alt_legal
 
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None
@@ -1382,13 +1245,8 @@ async def _run_find_pipeline(
             kept_docs, kept_scores, sub_qs, max_results=max(settings.default_find_results, min(6, len(sub_qs) + 2))
         )
         final_ranked = []
-        seen_mh_urls: set[str] = set()
         for pos in chosen_pos:
             rc = ranked[pos]
-            cu_mh = canonicalize_url(docs[rc.index]["url"])
-            if cu_mh in seen_mh_urls:
-                continue
-            seen_mh_urls.add(cu_mh)
             if pos in labels:
                 rc.why = clip_chars(f"{labels[pos]}; {rc.why}", settings.max_why_chars)
             final_ranked.append(rc)

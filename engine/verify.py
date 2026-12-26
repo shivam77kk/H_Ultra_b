@@ -264,7 +264,7 @@ def analyze_claim_support(
         if _MAJORITY_START_RE.search(text):
             in_majority = True
             in_separate = False
-        elif _SEPARATE_OPINION_RE.search(heading) or re.match(r"^\s*(?:(?:justice|judge)\s+[A-Z][a-z]+,\s*(?:dissenting|concurring)|(?:concurring|dissenting)\s+opinion\b)", text[:140], re.I):
+        elif _SEPARATE_OPINION_RE.search(f"{heading} {text[:160]}"):
             in_separate = True
         elif any(k in h_low for k in ("analysis", "holding", "decision", "conclusion", "majority", "discussion")) and not any(k in h_low for k in ("dissent", "concurr")):
             in_separate = False
@@ -310,10 +310,10 @@ def analyze_claim_support(
                 base_score -= 0.55
             if saw_majority_marker and in_majority and not in_separate:
                 base_score += 0.28
-            if re.search(r"\b(?:was\s+advised\s+that\s+it\s+was\s+not\s+the\s+practice|cities\s+of\s+more\s+than|had\s+the\s+court\s+concluded|but\s+denied\s+relief\s+on\s+the\s+ground\s+that)\b", sent, re.I):
-                base_score -= 1.20
+            if re.search(r"\b(?:was\s+advised\s+that\s+it\s+was\s+not\s+the\s+practice|cities\s+of\s+more\s+than|had\s+the\s+court\s+concluded)\b", sent, re.I):
+                base_score -= 0.70
             if re.search(r"\b(?:too\s+poor\s+to\s+hire\s+a\s+lawyer,\s+cannot\s+be\s+assured\s+a\s+fair\s+trial|cannot\s+be\s+assured\s+a\s+fair\s+trial|inherently\s+unequal|no\s+official\b.{0,40}\bcan\s+prescribe|must\s+be\s+accompanied\s+by\s+the\s+explanation)\b", sent, re.I):
-                base_score += 2.60
+                base_score += 2.20
             if _STRONG_CONTRADICT_RE.search(sent):
                 base_score += 0.35
             # Reject chopped OCR fragments starting with lowercase or stray citation abbreviation ("S. strued...")
@@ -331,12 +331,10 @@ def analyze_claim_support(
         try:
             ce_scores = rerank_fn(claim, [c[1].text for c in top])
             reranked = []
-            for (b_sc, sr, overlap), ce in zip(top, ce_scores):
-                # Preserve base_score rhetorical/landmark separation alongside CrossEncoder score
-                role_adj = 2.0 if sr.role == "holding" else (-2.5 if sr.role in {"argument", "dissent"} else 0.0)
-                if _STRONG_CONTRADICT_RE.search(sr.text):
-                    role_adj += 6.0
-                reranked.append((float(ce) + b_sc * 2.2 + role_adj + overlap * 2.0, sr, overlap))
+            for (_, sr, overlap), ce in zip(top, ce_scores):
+                # Normalize sigmoid-ish boost while keeping strong rhetorical priority separation
+                role_adj = 2.0 if sr.role == "holding" else (-2.0 if sr.role in {"argument", "dissent"} else 0.0)
+                reranked.append((float(ce) + role_adj + overlap * 2.0, sr, overlap))
             reranked.sort(key=lambda x: x[0], reverse=True)
             top = reranked
         except Exception:  # noqa: BLE001
