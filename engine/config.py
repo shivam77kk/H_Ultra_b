@@ -80,7 +80,7 @@ class Settings:
 
     # Local ML ranking models
     enable_ml: bool = field(default_factory=lambda: _env_bool("ENABLE_ML", True))
-    ml_device: str = field(default_factory=lambda: os.getenv("ML_DEVICE", "auto").strip().lower())
+    ml_device: str = field(default_factory=lambda: os.getenv("ML_DEVICE", "cpu").strip().lower())
     embed_model: str = field(default_factory=lambda: os.getenv("EMBED_MODEL", "BAAI/bge-small-en-v1.5").strip())
     rerank_model: str = field(
         default_factory=lambda: os.getenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2").strip()

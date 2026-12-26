@@ -1,0 +1,774 @@
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from typing import Any, Optional
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup, NavigableString, Tag
+
+from engine.charts import ExtractedChart, extract_charts
+from engine.clean import extract_main_prose, extract_title, fast_strip_boilerplate
+from engine.dates import RuleEvent, extract_document_date, extract_rule_events, resolve_timeline
+from engine.models import SliceKind, WarningItem
+from engine.safety import (
+    SafetyReport,
+    classify_provenance,
+    provenance_title_prefix,
+    sanitize_html,
+    strip_zero_width,
+)
+from engine.tokens import clip_chars, estimate_tokens, truncate_to_tokens
+
+_UNIT_BANNER_RE = re.compile(
+    r"\([^)]{0,30}\b(?:in\s+(?:millions|thousands|billions|hundreds)|"
+    r"measured\s+in\s+[a-zµ%/]+|"
+    r"(?:dollars|USD|EUR|GBP|\$)\s+in\s+(?:millions|thousands|billions)|"
+    r"values?\s+in\s+[a-zµ%/]+|"
+    r"except\s+(?:per\s+share|share|number))[^)]{0,80}\)",
+    re.I,
+)
+_FOOTNOTE_RE = re.compile(r"^\s*(?:[*†‡§¶]+|\(\d+\)|\[\d+\]|note\s*\d*[:.\-]|source\s*:|footnote)", re.I)
+_CURRENCY_SYM_RE = re.compile(r"^[\$€£¥]$")
+_NUM_CELL_RE = re.compile(r"^[(\-]?[\d,]+(?:\.\d+)?[)\-]?%?$")
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+@dataclass
+class PageSlice:
+    slice_id: str
+    kind: SliceKind
+    title: str
+    content: str
+    tokens: int
+    heading: str = ""
+    provenance: str = "general"
+    spoofed_ugc: bool = False
+    is_accepted_answer: bool = False
+    date: Optional[str] = None
+    warnings: list[WarningItem] = field(default_factory=list)
+    raw_order: int = 0
+    derived_from_geometry: bool = False
+
+
+@dataclass
+class PageAnalysis:
+    url: str
+    final_url: str
+    title: str
+    doc_date: Optional[str]
+    full_text_tokens: int
+    slices: list[PageSlice]
+    warnings: list[WarningItem]
+    safety: SafetyReport
+    charts: list[ExtractedChart]
+    rule_events: list[RuleEvent]
+    plain_text: str
+
+
+def _make_slice_id(url: str, kind: SliceKind, label: str, content_head: str, idx: int) -> str:
+    path = urlsplit(url).path or "/"
+    slug = _SLUG_RE.sub("-", label.lower()).strip("-")[:28] or kind
+    digest = hashlib.sha1(f"{path}|{kind}|{label}|{content_head[:180]}|{idx}".encode("utf-8")).hexdigest()[:10]
+    sid = f"{kind[0]}-{slug}-{digest}"
+    return sid[:200]
+
+
+def _clean_cell_text(text: str) -> str:
+    return " ".join(strip_zero_width(text).replace("\xa0", " ").split())
+
+
+def _expand_table_grid(table: Tag) -> list[list[str]]:
+    """Expand rowspan and colspan accurately into a 2D rectangular grid."""
+    rows = table.find_all("tr")
+    grid: list[list[str]] = []
+    # Map (r_idx, c_idx) -> occupied text from rowspan/colspan
+    occupied: dict[tuple[int, int], str] = {}
+
+    for r_idx, tr in enumerate(rows):
+        row_cells: list[str] = []
+        c_idx = 0
+        # Walk direct cell children (avoid pulling nested table cells twice)
+        cells = tr.find_all(["th", "td"], recursive=False)
+        for cell in cells:
+            while (r_idx, c_idx) in occupied:
+                row_cells.append(occupied.pop((r_idx, c_idx)))
+                c_idx += 1
+            text = _clean_cell_text(cell.get_text(" ", strip=True))
+            try:
+                rowspan = max(1, min(50, int(cell.get("rowspan") or 1)))
+            except ValueError:
+                rowspan = 1
+            try:
+                colspan = max(1, min(30, int(cell.get("colspan") or 1)))
+            except ValueError:
+                colspan = 1
+            for dr in range(rowspan):
+                for dc in range(colspan):
+                    if dr == 0 and dc == 0:
+                        row_cells.append(text)
+                    elif dr == 0:
+                        row_cells.append(text)
+                    else:
+                        occupied[(r_idx + dr, c_idx + dc)] = text
+            c_idx += colspan
+        while (r_idx, c_idx) in occupied:
+            row_cells.append(occupied.pop((r_idx, c_idx)))
+            c_idx += 1
+        # Merge EDGAR-style standalone currency symbol cells ("$" | "12,345" -> "$12,345")
+        merged: list[str] = []
+        i = 0
+        while i < len(row_cells):
+            cur = row_cells[i]
+            if _CURRENCY_SYM_RE.match(cur) and i + 1 < len(row_cells) and _NUM_CELL_RE.match(row_cells[i + 1]):
+                merged.append(f"{cur}{row_cells[i + 1]}")
+                i += 2
+            elif cur == ")" and merged and merged[-1].startswith("("):
+                merged[-1] = merged[-1] + ")"
+                i += 1
+            else:
+                merged.append(cur)
+                i += 1
+        if any(c for c in merged):
+            grid.append(merged)
+
+    if not grid:
+        return []
+    # Drop columns that are completely empty across all rows (huge token saver on SEC filings!)
+    max_cols = max(len(r) for r in grid)
+    for r in grid:
+        if len(r) < max_cols:
+            r.extend([""] * (max_cols - len(r)))
+    keep_cols = [c for c in range(max_cols) if any(r[c] for r in grid)]
+    if not keep_cols:
+        return []
+    return [[r[c] for c in keep_cols] for r in grid]
+
+
+def _split_header_body(table: Tag, grid: list[list[str]]) -> tuple[list[str], list[list[str]]]:
+    """Detect single or multi-row headers (thead or leading th/date rows) and join with ' / '."""
+    if not grid:
+        return [], []
+    thead = table.find("thead", recursive=False)
+    n_hdr = 0
+    if thead:
+        n_hdr = len([tr for tr in thead.find_all("tr", recursive=False) if _clean_cell_text(tr.get_text())])
+    else:
+        # Check leading rows that are mostly <th> or contain year/date headers without body numbers
+        for r_idx, tr in enumerate(table.find_all("tr")[:4]):
+            ths = tr.find_all("th", recursive=False)
+            tds = tr.find_all("td", recursive=False)
+            txt = _clean_cell_text(tr.get_text(" ", strip=True))
+            if not txt:
+                continue
+            if ths and len(ths) >= len(tds):
+                n_hdr = r_idx + 1
+            elif r_idx < 2 and re.search(r"\b(19|20)\d{2}\b", txt) and not re.search(r"\$\s*\d{2,}", txt):
+                n_hdr = r_idx + 1
+            elif r_idx == 0 and len(grid) > 1:
+                # Default: first row is header unless it starts with a numeric row
+                first_vals = grid[0][1:]
+                if first_vals and not any(_NUM_CELL_RE.match(v.replace("$", "")) for v in first_vals if v):
+                    n_hdr = 1
+                else:
+                    break
+            else:
+                break
+
+    n_hdr = max(0, min(n_hdr, len(grid) - 1)) if len(grid) > 1 else 0
+    if n_hdr == 0:
+        cols = [f"Col {i+1}" for i in range(len(grid[0]))]
+        return cols, grid
+    hdr_rows = grid[:n_hdr]
+    body_rows = grid[n_hdr:]
+    ncols = len(grid[0])
+    headers: list[str] = []
+    for c in range(ncols):
+        parts: list[str] = []
+        for hr in hdr_rows:
+            val = hr[c].strip()
+            if val and (not parts or parts[-1] != val):
+                parts.append(val)
+        headers.append(" / ".join(parts) if parts else ("" if c == 0 else f"Col {c+1}"))
+    if not headers[0]:
+        headers[0] = "Item"
+    return headers, body_rows
+
+
+def _table_metadata(table: Tag) -> tuple[str, str, str]:
+    """Extract (caption, units_banner, footnotes) around a table."""
+    caption = ""
+    cap_tag = table.find("caption", recursive=False)
+    if cap_tag:
+        caption = _clean_cell_text(cap_tag.get_text(" ", strip=True))
+
+    units_hits: list[str] = []
+    # Check previous siblings (up to 3 non-empty) for caption / unit note like "(in millions)"
+    prev = table.previous_sibling
+    steps = 0
+    while prev is not None and steps < 5:
+        if isinstance(prev, Tag):
+            t = _clean_cell_text(prev.get_text(" ", strip=True))
+            if t:
+                steps += 1
+                for m in _UNIT_BANNER_RE.finditer(t):
+                    u = m.group(0)
+                    if u not in units_hits:
+                        units_hits.append(u)
+                if not caption and len(t) <= 140 and prev.name in {"h1", "h2", "h3", "h4", "h5", "p", "div"}:
+                    if not (t.startswith("(") and t.endswith(")") and _UNIT_BANNER_RE.search(t)):
+                        caption = t
+        prev = prev.previous_sibling
+
+    # Scan table top rows for unit notes too
+    top_text = " ".join(_clean_cell_text(tr.get_text(" ", strip=True)) for tr in table.find_all("tr")[:3])
+    for m in _UNIT_BANNER_RE.finditer(top_text):
+        u = m.group(0)
+        if u not in units_hits:
+            units_hits.append(u)
+
+    footnotes: list[str] = []
+    tfoot = table.find("tfoot", recursive=False)
+    if tfoot:
+        ft = _clean_cell_text(tfoot.get_text(" ", strip=True))
+        if ft:
+            footnotes.append(ft[:300])
+    nxt = table.next_sibling
+    n_steps = 0
+    while nxt is not None and n_steps < 3:
+        if isinstance(nxt, Tag):
+            t = _clean_cell_text(nxt.get_text(" ", strip=True))
+            if t:
+                n_steps += 1
+                if _FOOTNOTE_RE.match(t) and len(t) <= 350:
+                    footnotes.append(t)
+                else:
+                    break
+        nxt = nxt.next_sibling
+
+    return caption[:140], " | ".join(units_hits)[:140], " | ".join(footnotes)[:300]
+
+
+def _nearest_heading(tag: Tag) -> str:
+    prev = tag
+    steps = 0
+    while prev is not None and steps < 40:
+        if prev.previous_sibling is not None:
+            prev = prev.previous_sibling
+            if isinstance(prev, Tag):
+                if prev.name in {"h1", "h2", "h3", "h4"}:
+                    return _clean_cell_text(prev.get_text(" ", strip=True))[:120]
+                h = prev.find(["h2", "h3", "h4"])
+                if h and len(_clean_cell_text(prev.get_text(" ", strip=True))) < 400:
+                    return _clean_cell_text(h.get_text(" ", strip=True))[:120]
+        else:
+            prev = prev.parent
+            if isinstance(prev, Tag) and prev.name in {"body", "html"}:
+                break
+        steps += 1
+    return ""
+
+
+def _slice_tables(
+    soup: BeautifulSoup,
+    url: str,
+    doc_date: Optional[str],
+    base_order: int,
+) -> tuple[list[PageSlice], int]:
+    """Produce standalone table slices (compact table or per-row/group slices with headers, units, caption, footnotes)."""
+    slices: list[PageSlice] = []
+    order = base_order
+
+    for table in soup.find_all("table"):
+        # Skip layout-only tables wrapping another table or having < 2 non-empty cells
+        if table.find("table") is not None:
+            continue
+        grid = _expand_table_grid(table)
+        if not grid or (len(grid) == 1 and len(grid[0]) <= 1):
+            continue
+        total_chars = sum(len(c) for r in grid for c in r)
+        if total_chars < 15:
+            continue
+
+        heading = _nearest_heading(table)
+        caption, units, footnotes = _table_metadata(table)
+        headers, body_rows = _split_header_body(table, grid)
+        prov, spoofed = classify_provenance(table, f"{caption} {heading}", heading=heading, url=url)
+        prefix = provenance_title_prefix(prov, spoofed)
+        label_base = caption or heading or "Table"
+        if units and units.lower() not in label_base.lower():
+            meta_line = f"Table: {label_base} | Units: {units}"
+        else:
+            meta_line = f"Table: {label_base}"
+        if doc_date:
+            meta_line += f" | Date: {doc_date}"
+        fn_line = f"\nFootnote: {footnotes}" if footnotes else ""
+
+        def _fmt_md_table(rows_slice: list[list[str]]) -> str:
+            h_line = "| " + " | ".join(headers) + " |"
+            sep = "| " + " | ".join("---" for _ in headers) + " |"
+            r_lines = ["| " + " | ".join(r[: len(headers)]) + " |" for r in rows_slice]
+            return f"{meta_line}\n{h_line}\n{sep}\n" + "\n".join(r_lines) + fn_line
+
+        full_md = _fmt_md_table(body_rows)
+        full_tok = estimate_tokens(full_md)
+
+        if full_tok <= 190 and len(body_rows) <= 8:
+            # Small table fits cleanly as one standalone slice
+            title = clip_chars(f"{prefix} Table: {label_base}".strip(), 110)
+            slices.append(
+                PageSlice(
+                    slice_id=_make_slice_id(url, "table", label_base, full_md, order),
+                    kind="table",
+                    title=title,
+                    content=full_md,
+                    tokens=full_tok,
+                    heading=heading,
+                    provenance=prov,
+                    spoofed_ugc=spoofed,
+                    date=doc_date,
+                    raw_order=order,
+                )
+            )
+            order += 1
+        else:
+            # Emit standalone per-row slices (with header, units, caption, footnotes) so any single row answers directly!
+            # Cap at 120 rows per giant table to stay crisp, keeping non-empty informative rows.
+            emitted_rows = 0
+            for r in body_rows:
+                if not any(c.strip() for c in r):
+                    continue
+                row_label = r[0].strip() if r and r[0].strip() else f"row {emitted_rows + 1}"
+                # Compact key-value form is far fewer tokens AND clearer for agents than repeating markdown separators!
+                pairs = [f"{headers[i]}: {r[i]}" for i in range(len(headers)) if i < len(r) and r[i].strip()]
+                row_content = f"{meta_line}\n" + " | ".join(pairs) + fn_line
+                row_tok = estimate_tokens(row_content)
+                title = clip_chars(f"{prefix} Table row: {row_label} ({label_base})".strip(), 110)
+                slices.append(
+                    PageSlice(
+                        slice_id=_make_slice_id(url, "table", f"{label_base}-{row_label}", row_content, order),
+                        kind="table",
+                        title=title,
+                        content=row_content,
+                        tokens=row_tok,
+                        heading=heading,
+                        provenance=prov,
+                        spoofed_ugc=spoofed,
+                        date=doc_date,
+                        raw_order=order,
+                    )
+                )
+                order += 1
+                emitted_rows += 1
+                if emitted_rows >= 120:
+                    break
+
+            # Also emit a compact grouped summary slice for tables <= 30 rows (helps multi-row balance sheet queries!)
+            if len(body_rows) <= 30:
+                grouped_md = truncate_to_tokens(full_md, 340)
+                title = clip_chars(f"{prefix} Table summary: {label_base}".strip(), 110)
+                slices.append(
+                    PageSlice(
+                        slice_id=_make_slice_id(url, "table", f"{label_base}-summary", grouped_md, order),
+                        kind="table",
+                        title=title,
+                        content=grouped_md,
+                        tokens=estimate_tokens(grouped_md),
+                        heading=heading,
+                        provenance=prov,
+                        spoofed_ugc=spoofed,
+                        date=doc_date,
+                        raw_order=order,
+                    )
+                )
+                order += 1
+
+        # Remove processed table so text pass doesn't duplicate every cell into prose slices
+        table.decompose()
+
+    return slices, order
+
+
+def _slice_structured_json(payload: Any, url: str, doc_date: Optional[str], base_order: int = 0) -> tuple[list[PageSlice], int]:
+    """Slice API / embedded JSON payloads (e.g., forum replies, threads, lists of records)."""
+    import json
+
+    slices: list[PageSlice] = []
+    order = base_order
+
+    def _walk(node: Any, path_label: str) -> None:
+        nonlocal order
+        if order >= base_order + 80:
+            return
+        if isinstance(node, list) and node and all(isinstance(x, dict) for x in node[:5]):
+            # Group forum replies/comments/items nicely into compact slices
+            for idx, item in enumerate(node[:60]):
+                txt_parts = []
+                for k, v in item.items():
+                    if isinstance(v, (str, int, float, bool)) and str(v).strip():
+                        txt_parts.append(f"{k}: {str(v).strip()}")
+                    elif isinstance(v, dict):
+                        sub = ", ".join(f"{sk}={sv}" for sk, sv in v.items() if isinstance(sv, (str, int, float)))
+                        if sub:
+                            txt_parts.append(f"{k}: ({sub[:160]})")
+                if not txt_parts:
+                    continue
+                body = " | ".join(txt_parts)
+                body = truncate_to_tokens(body, 260)
+                title = clip_chars(f"{path_label} #{idx+1}" + (f": {item.get('title') or item.get('author') or ''}" if (item.get('title') or item.get('author')) else ""), 110)
+                prov = "forum-reply" if re.search(r"repl|comment|post|answer|message", path_label, re.I) else "official"
+                is_acc = bool(item.get("accepted") or item.get("is_accepted") or item.get("solved") or item.get("solution"))
+                slices.append(
+                    PageSlice(
+                        slice_id=_make_slice_id(url, "section", title, body, order),
+                        kind="section",
+                        title=title,
+                        content=body,
+                        tokens=estimate_tokens(body),
+                        heading=path_label,
+                        provenance=prov,
+                        is_accepted_answer=is_acc,
+                        date=doc_date,
+                        raw_order=order,
+                    )
+                )
+                order += 1
+            return
+        if isinstance(node, dict):
+            # Pull direct scalar summary first if significant
+            scalars = [f"{k}: {v}" for k, v in node.items() if isinstance(v, (str, int, float, bool)) and str(v).strip()]
+            if len(scalars) >= 2:
+                body = truncate_to_tokens(" | ".join(scalars), 240)
+                title = clip_chars(f"Data: {path_label}", 110)
+                slices.append(
+                    PageSlice(
+                        slice_id=_make_slice_id(url, "section", title, body, order),
+                        kind="section",
+                        title=title,
+                        content=body,
+                        tokens=estimate_tokens(body),
+                        heading=path_label,
+                        provenance="general",
+                        date=doc_date,
+                        raw_order=order,
+                    )
+                )
+                order += 1
+            for k, v in node.items():
+                if isinstance(v, (list, dict)):
+                    _walk(v, f"{path_label}.{k}" if path_label else str(k))
+
+    _walk(payload, "json")
+    return slices, order
+
+
+def analyze_page(
+    raw_html: str,
+    url: str,
+    *,
+    final_url: str = "",
+    content_type: str = "text/html",
+    extra_json_payloads: Optional[list[tuple[str, Any]]] = None,
+    extra_charts: Optional[list[ExtractedChart]] = None,
+    extra_warnings: Optional[list[WarningItem]] = None,
+    query_as_of: Optional[str] = None,
+) -> PageAnalysis:
+    """Run full safety -> clean -> chart -> table -> section -> temporal analysis pipeline."""
+    eff_url = final_url or url
+    warnings: list[WarningItem] = list(extra_warnings or [])
+
+    # Handle pure JSON API documents cleanly
+    if "application/json" in content_type.lower() or (raw_html.lstrip().startswith(("{", "[")) and "<html" not in raw_html[:500].lower()):
+        import json
+
+        try:
+            payload = json.loads(raw_html)
+        except json.JSONDecodeError:
+            payload = None
+        if payload is not None:
+            slices, _ = _slice_structured_json(payload, eff_url, None, 0)
+            plain = raw_html[:100_000]
+            return PageAnalysis(
+                url=url,
+                final_url=eff_url,
+                title=url.rsplit("/", 1)[-1] or url,
+                doc_date=None,
+                full_text_tokens=estimate_tokens(raw_html),
+                slices=slices,
+                warnings=warnings,
+                safety=SafetyReport(cleaned_html=raw_html),
+                charts=[],
+                rule_events=extract_rule_events(plain, eff_url),
+                plain_text=plain,
+            )
+
+    full_text_tokens = estimate_tokens(re.sub(r"<[^>]+>", " ", raw_html))
+
+    # 1. Extract charts from raw HTML BEFORE safety/boilerplate strips <script>/chart SVG data
+    charts = extract_charts(raw_html, base_url=eff_url, extra_json_payloads=extra_json_payloads)
+    if extra_charts:
+        charts.extend(extra_charts)
+
+    # 2. Extract document date from raw HTML
+    doc_date = extract_document_date(raw_html, url=eff_url)
+    title = extract_title(raw_html, url=eff_url)
+
+    # 3. Safety pass: remove hidden text / comments / zero-width chars, flag quoted visible attacks
+    safety = sanitize_html(raw_html)
+    warnings.extend(safety.warnings)
+
+    # 4. Fast Lexbor boilerplate removal (keeps tables & semantic containers intact!)
+    cleaned_html = fast_strip_boilerplate(safety.cleaned_html)
+    soup = BeautifulSoup(cleaned_html, "lxml")
+
+    # Also drop residual SVG tags from prose walk (we already extracted charts separately)
+    for svg in soup.find_all("svg"):
+        svg.decompose()
+
+    slices: list[PageSlice] = []
+    order = 0
+
+    # 5. Table extraction (destroys extracted table nodes so prose pass won't duplicate them)
+    table_slices, order = _slice_tables(soup, eff_url, doc_date, order)
+    slices.extend(table_slices)
+
+    # 6. Chart slices
+    for ch in charts:
+        if ch.source == "linked-data" and ch.content.startswith("Data source links:") and not extra_charts:
+            # Pure pointer, skip empty placeholder unless hydrated
+            continue
+        ch_content = f"Chart: {ch.title}\n{ch.content}"
+        if doc_date:
+            ch_content = f"Chart: {ch.title} | Date: {doc_date}\n{ch.content}"
+        ch_content = truncate_to_tokens(ch_content, 320)
+        slices.append(
+            PageSlice(
+                slice_id=_make_slice_id(eff_url, "chart", ch.title, ch_content, order),
+                kind="chart",
+                title=clip_chars(f"[Chart] {ch.title}", 110),
+                content=ch_content,
+                tokens=estimate_tokens(ch_content),
+                heading=ch.title,
+                provenance="official",
+                date=doc_date,
+                warnings=list(ch.warnings),
+                raw_order=order,
+                derived_from_geometry=ch.derived_from_geometry,
+            )
+        )
+        warnings.extend(ch.warnings)
+        order += 1
+
+    # 7. Structural section & UGC/forum slicing (keeps review/comment/reply provenance boundaries!)
+    heading_stack: list[str] = []
+    cur_heading = title
+    cur_tag: Optional[Tag] = None
+    cur_blocks: list[str] = []
+    cur_prov = "general"
+    cur_spoofed = False
+    cur_accepted = False
+
+    def _flush() -> None:
+        nonlocal order, cur_blocks, cur_spoofed, cur_accepted
+        if not cur_blocks:
+            return
+        joined = "\n".join(b for b in cur_blocks if b.strip()).strip()
+        cur_blocks = []
+        if len(joined) < 12:
+            return
+        # Split oversized sections at paragraph / sentence boundaries into 120..280 tok slices
+        parts: list[str] = []
+        buf: list[str] = []
+        buf_tok = 0
+        for para in joined.split("\n"):
+            pt = estimate_tokens(para)
+            if buf and buf_tok + pt > 280:
+                parts.append("\n".join(buf))
+                buf = []
+                buf_tok = 0
+            if pt > 340:
+                # Split long paragraph by sentence, and hard-split punctuation-free blocks on whitespace
+                s_buf: list[str] = []
+                s_tok = 0
+                for sent in re.split(r"(?<=[.!?])\s+", para):
+                    st = estimate_tokens(sent)
+                    if st > 320:
+                        # Hard-split long punctuation-free blocks (e.g. code scripts) on whitespace
+                        if s_buf:
+                            parts.append(" ".join(s_buf))
+                            s_buf = []
+                            s_tok = 0
+                        w_buf: list[str] = []
+                        w_tok = 0
+                        for word in sent.split():
+                            wt = max(1, estimate_tokens(word))
+                            if w_buf and w_tok + wt > 250:
+                                parts.append(" ".join(w_buf))
+                                w_buf = [word]
+                                w_tok = wt
+                            else:
+                                w_buf.append(word)
+                                w_tok += wt
+                        if w_buf:
+                            parts.append(" ".join(w_buf))
+                        continue
+                    if s_buf and s_tok + st > 260:
+                        parts.append(" ".join(s_buf))
+                        s_buf = [sent]
+                        s_tok = st
+                    else:
+                        s_buf.append(sent)
+                        s_tok += st
+                if s_buf:
+                    parts.append(" ".join(s_buf))
+            else:
+                buf.append(para)
+                buf_tok += pt
+        if buf:
+            parts.append("\n".join(buf))
+
+        prefix = provenance_title_prefix(cur_prov, cur_spoofed)
+        for p_idx, part in enumerate(parts):
+            head_lbl = cur_heading or title or "Section"
+            if len(parts) > 1:
+                head_lbl = f"{head_lbl} ({p_idx+1}/{len(parts)})"
+            title_str = clip_chars(f"{prefix} {head_lbl}".strip(), 110)
+            tok = estimate_tokens(part)
+            slices.append(
+                PageSlice(
+                    slice_id=_make_slice_id(eff_url, "section", head_lbl, part, order),
+                    kind="section",
+                    title=title_str,
+                    content=part,
+                    tokens=tok,
+                    heading=cur_heading,
+                    provenance=cur_prov,
+                    spoofed_ugc=cur_spoofed,
+                    is_accepted_answer=cur_accepted,
+                    date=doc_date,
+                    raw_order=order,
+                )
+            )
+            order += 1
+        cur_spoofed = False
+        cur_accepted = False
+
+    body = soup.body or soup
+    block_tags = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "dt", "dd"}
+    for el in body.find_all(list(block_tags)):
+        # Skip nested block tags inside already-processed li/blockquote/pre
+        if el.name in {"p", "li"} and el.find_parent(["blockquote", "pre"]):
+            continue
+        if el.find(list(block_tags - {"p"})) and el.name not in {"blockquote", "pre"}:
+            # Container holding nested structural elements; children will be visited
+            continue
+        txt = _clean_cell_text(el.get_text(" ", strip=True))
+        if not txt or len(txt) < 3:
+            continue
+
+        if el.name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            _flush()
+            lvl = int(el.name[1])
+            while len(heading_stack) >= lvl:
+                heading_stack.pop()
+            heading_stack.append(txt[:80])
+            cur_heading = " > ".join(heading_stack[-2:])
+            cur_tag = el
+            cur_prov, cur_spoofed = classify_provenance(el, txt, heading=cur_heading, url=eff_url)
+            continue
+
+        prov, spoofed = classify_provenance(el, txt, heading=cur_heading, url=eff_url)
+        # Check forum accepted-answer / moderator badges
+        anc_attrs = " ".join(
+            f"{' '.join(a.get('class') or []) if isinstance(a.get('class'), list) else a.get('class') or ''} {a.get('data-accepted') or ''}"
+            for a in [el, *list(el.parents)[:3]]
+            if isinstance(a, Tag)
+        ).lower()
+        is_acc = bool(re.search(r"accepted|solved|best[-_]?answer|solution|verified[-_]?answer", anc_attrs))
+
+        # Break slice cleanly when provenance flips (e.g., official notice -> customer review!)
+        if prov != cur_prov or (spoofed and not cur_spoofed):
+            _flush()
+            cur_prov = prov
+            cur_spoofed = spoofed
+        elif spoofed:
+            cur_spoofed = True
+        if is_acc:
+            cur_accepted = True
+        if el.name == "blockquote":
+            txt = f"> {txt}"
+        elif el.name == "li":
+            txt = f"- {txt}"
+        cur_blocks.append(txt)
+        cur_tag = el
+
+    _flush()
+
+    # 8. If structural pass found almost nothing (e.g., div-soup article), try trafilatura prose fallback
+    if len(slices) == 0 or sum(s.tokens for s in slices) < 40:
+        prose = extract_main_prose(safety.cleaned_html, url=eff_url)
+        if prose:
+            for idx, para in enumerate([p.strip() for p in prose.split("\n\n") if len(p.strip()) >= 20]):
+                part = truncate_to_tokens(para, 260)
+                slices.append(
+                    PageSlice(
+                        slice_id=_make_slice_id(eff_url, "section", title, part, order),
+                        kind="section",
+                        title=clip_chars(f"{title} ({idx+1})", 110),
+                        content=part,
+                        tokens=estimate_tokens(part),
+                        heading=title,
+                        provenance="general",
+                        date=doc_date,
+                        raw_order=order,
+                    )
+                )
+                order += 1
+
+    # 9. Append slices recovered from XHR JSON / embedded JSON (e.g. locked forum replies!)
+    if extra_json_payloads:
+        for src_u, payload in extra_json_payloads:
+            if src_u.endswith("#__chart_instances__"):
+                continue
+            j_slices, order = _slice_structured_json(payload, eff_url, doc_date, order)
+            slices.extend(j_slices)
+
+    # Deduplicate near-identical slice text within this page
+    deduped: list[PageSlice] = []
+    seen_txt: set[str] = set()
+    for s in slices:
+        sig = re.sub(r"\W+", "", s.content.lower())[:180]
+        if sig and sig in seen_txt:
+            continue
+        if sig:
+            seen_txt.add(sig)
+        deduped.append(s)
+
+    plain_text = "\n\n".join(s.content for s in deduped)
+    rule_events = extract_rule_events(plain_text, source_url=eff_url)
+    if rule_events:
+        resolve_timeline(rule_events, query_as_of)
+
+    # Deduplicate warnings by (code, detail)
+    uniq_warnings: list[WarningItem] = []
+    seen_w: set[tuple[str, str]] = set()
+    for w in warnings:
+        wk = (w.code, w.detail)
+        if wk not in seen_w:
+            seen_w.add(wk)
+            uniq_warnings.append(w)
+
+    return PageAnalysis(
+        url=url,
+        final_url=eff_url,
+        title=title,
+        doc_date=doc_date,
+        full_text_tokens=full_text_tokens,
+        slices=deduped,
+        warnings=uniq_warnings,
+        safety=safety,
+        charts=charts,
+        rule_events=rule_events,
+        plain_text=plain_text,
+    )

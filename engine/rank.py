@@ -1,0 +1,414 @@
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+from rank_bm25 import BM25Okapi
+
+from engine.config import settings
+from engine.dates import QueryTemporal, parse_query_temporal, temporal_score_adjustment
+from engine.tokens import clip_chars
+from engine.trust import assess_evidence, deduplicate_indices
+
+logger = logging.getLogger(__name__)
+
+# Preserve alphanumerics, lot codes, dollar amounts, percentages, units, and hyphenated tokens
+_BM25_TOK_RE = re.compile(r"\$?[\d]+(?:[.,]\d+)?%?|[a-z0-9]+(?:[-_/][a-z0-9]+)*", re.I)
+_BM25_STOP = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "has", "have",
+        "had", "its", "their", "they", "them", "been", "being", "also", "such", "than", "then",
+        "into", "over", "under", "about", "which", "what", "who", "whom", "can", "may", "will",
+        "would", "could", "should", "but", "not", "all", "any", "our", "your", "her", "his", "she",
+        "he", "it", "is", "in", "on", "at", "to", "of", "by", "as", "an", "a", "or",
+    }
+)
+
+
+def tokenize_bm25(text: str) -> list[str]:
+    toks = [t.lower() for t in _BM25_TOK_RE.findall(text) if len(t) >= 1]
+    filtered = [t for t in toks if t not in _BM25_STOP]
+    return filtered or toks
+
+
+def _bm25_scores(query: str, corpus_texts: list[str]) -> list[float]:
+    if not corpus_texts:
+        return []
+    q_toks = tokenize_bm25(query)
+    if not q_toks:
+        return [0.0] * len(corpus_texts)
+    docs_tok = [tokenize_bm25(t) for t in corpus_texts]
+    if all(len(d) == 0 for d in docs_tok):
+        return [0.0] * len(corpus_texts)
+    # BM25Okapi can divide by zero or produce negative/zero IDF on tiny 2-doc corpora
+    bm25 = BM25Okapi(docs_tok)
+    raw = bm25.get_scores(q_toks)
+    # Add light exact-term overlap bonus for tiny corpora (1-3 docs) where IDF <= 0
+    if len(corpus_texts) <= 4:
+        q_set = set(q_toks)
+        bonus = [sum(1 for t in set(d) if t in q_set) / max(1, len(q_set)) for d in docs_tok]
+        return [float(r) + b * 1.5 for r, b in zip(raw, bonus)]
+    return [float(x) for x in raw]
+
+
+def _rrf_fuse(rank_lists: list[list[int]], n: int, k: int = 60) -> list[float]:
+    scores = [0.0] * n
+    for rl in rank_lists:
+        for rank_idx, doc_idx in enumerate(rl):
+            scores[doc_idx] += 1.0 / (k + rank_idx + 1)
+    return scores
+
+
+@dataclass
+class RankedCandidate:
+    index: int
+    score: float
+    trust: float
+    why: str
+    dup_count: int = 0
+    role_sim: float = 0.0
+    temporal_note: Optional[str] = None
+
+
+class HybridRanker:
+    """Hybrid BM25 + local BGE-small + RRF + cross-encoder reranker with role intent & MPS lock."""
+
+    def __init__(self) -> None:
+        self._embedder = None
+        self._reranker = None
+        self._device = "cpu"
+        self._loaded = False
+        self._load_error: Optional[str] = None
+        self._lock = threading.Lock()
+        self.load_ms = 0
+
+    @property
+    def ml_ready(self) -> bool:
+        return self._embedder is not None and self._reranker is not None
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    def load(self) -> None:
+        """Load small embedding model and cross-encoder from local disk (no startup network stall)."""
+        if self._loaded or not settings.enable_ml:
+            return
+        with self._lock:
+            if self._loaded:
+                return
+            t0 = time.perf_counter()
+            try:
+                import torch
+                from sentence_transformers import CrossEncoder, SentenceTransformer
+
+                if settings.ml_device == "auto":
+                    dev = "mps" if torch.backends.mps.is_available() else "cpu"
+                else:
+                    dev = settings.ml_device
+                local_only = settings.ml_local_only
+                self._embedder = SentenceTransformer(
+                    settings.embed_model,
+                    device=dev,
+                    local_files_only=local_only,
+                )
+                self._reranker = CrossEncoder(
+                    settings.rerank_model,
+                    device=dev,
+                    local_files_only=local_only,
+                )
+                self._device = dev
+                # Quick warmup forward pass so first real request doesn't pay MPS shader compilation
+                _ = self._embedder.encode(["warmup"], normalize_embeddings=True, show_progress_bar=False)
+                _ = self._reranker.predict([["warmup", "warmup"]], show_progress_bar=False)
+                self.load_ms = int((time.perf_counter() - t0) * 1000)
+                logger.info("Loaded ML models on %s in %d ms", dev, self.load_ms)
+            except Exception as exc:  # noqa: BLE001
+                self._load_error = f"{type(exc).__name__}: {exc}"
+                self._embedder = None
+                self._reranker = None
+                logger.warning("ML models unavailable (using BM25 fallback): %s", self._load_error)
+            finally:
+                self._loaded = True
+
+    def embed_texts(self, texts: list[str]) -> Optional[np.ndarray]:
+        if self._embedder is None or not texts:
+            return None
+        with self._lock:
+            vecs = self._embedder.encode(
+                [t[:1200] for t in texts],
+                normalize_embeddings=True,
+                batch_size=32,
+                show_progress_bar=False,
+            )
+            return np.asarray(vecs, dtype=np.float32)
+
+    def rerank_pairs(self, query: str, texts: list[str]) -> Optional[list[float]]:
+        if self._reranker is None or not texts:
+            return None
+        with self._lock:
+            scores = self._reranker.predict(
+                [[query, t[:1400]] for t in texts],
+                batch_size=16,
+                show_progress_bar=False,
+            )
+            return [float(s) for s in scores]
+
+    def _compute_role_boosts(
+        self,
+        role: Optional[str],
+        query: str,
+        doc_texts: list[str],
+        doc_vecs: Optional[np.ndarray],
+    ) -> tuple[list[float], list[float]]:
+        """Zero-fixed-list role-intent expansion using decoupled role embedding + lexical overlap."""
+        n = len(doc_texts)
+        if not role or not role.strip():
+            return [0.0] * n, [0.0] * n
+
+        role_clean = role.strip()
+        # Extract semantic intent query framed by reader's purpose
+        role_sims = [0.0] * n
+        role_boosts = [0.0] * n
+
+        if doc_vecs is not None and self._embedder is not None:
+            r_vec = self.embed_texts([f"Information specifically useful for a {role_clean}: {query}", role_clean])
+            if r_vec is not None and len(r_vec) == 2:
+                # Decoupled similarity to role intent alone vs combined role+query
+                sim_rq = doc_vecs @ r_vec[0]
+                sim_r = doc_vecs @ r_vec[1]
+                # Z-normalize across candidates so role sharply differentiates even close docs!
+                combined = 0.55 * sim_r + 0.45 * sim_rq
+                mean = float(np.mean(combined))
+                std = float(np.std(combined)) + 1e-6
+                for i in range(n):
+                    role_sims[i] = float(sim_r[i])
+                    role_boosts[i] = float(np.clip((combined[i] - mean) / std, -1.5, 2.0)) * 0.28
+        else:
+            # Pure lexical fallback when ML disabled
+            r_toks = {t for t in tokenize_bm25(role_clean) if len(t) >= 3}
+            if r_toks:
+                for i, txt in enumerate(doc_texts):
+                    dt = set(tokenize_bm25(txt))
+                    ov = len(r_toks & dt) / len(r_toks)
+                    role_sims[i] = ov
+                    role_boosts[i] = ov * 0.35
+        return role_boosts, role_sims
+
+    def rank_documents(
+        self,
+        query: str,
+        docs: list[dict],
+        *,
+        role: Optional[str] = None,
+        temporal: Optional[QueryTemporal] = None,
+        dedup: bool = True,
+    ) -> list[RankedCandidate]:
+        """Rank candidate documents using BM25 + BGE-small + RRF + cross-encoder + role/time/evidence/dedup."""
+        n = len(docs)
+        if n == 0:
+            return []
+        qt = temporal or parse_query_temporal(query)
+        eff_query = f"{query} (for {role})" if role and role.strip() else query
+        texts = [f"{d.get('title', '')}\n{d.get('text', '')}" for d in docs]
+
+        # 1. BM25 retrieval
+        bm25 = _bm25_scores(eff_query, texts)
+        bm25_order = sorted(range(n), key=lambda i: bm25[i], reverse=True)
+        rank_lists = [bm25_order]
+
+        # 2. Dense embeddings (BAAI/bge-small-en-v1.5)
+        doc_vecs = self.embed_texts(texts) if self._embedder is not None else None
+        if doc_vecs is not None:
+            q_prompt = f"Represent this sentence for searching relevant passages: {eff_query}"
+            q_vec = self.embed_texts([q_prompt])
+            if q_vec is not None:
+                dense = (doc_vecs @ q_vec[0]).tolist()
+                dense_order = sorted(range(n), key=lambda i: dense[i], reverse=True)
+                rank_lists.append(dense_order)
+
+        # 3. Reciprocal Rank Fusion
+        fused = _rrf_fuse(rank_lists, n, k=60)
+        fused_order = sorted(range(n), key=lambda i: fused[i], reverse=True)
+
+        # 4. Cross-encoder rerank on top 30
+        ce_norm = [0.0] * n
+        top_k = fused_order[: min(30, n)]
+        if self._reranker is not None and len(top_k) > 1:
+            ce_query = f"As a {role.strip()}, I need: {query}" if role and role.strip() else query
+            ce_scores = self.rerank_pairs(ce_query, [texts[i] for i in top_k])
+            if ce_scores:
+                arr = np.asarray(ce_scores, dtype=np.float32)
+                std = float(np.std(arr)) + 1e-6
+                mean = float(np.mean(arr))
+                for idx, s in zip(top_k, ce_scores):
+                    # Smooth normalized score centered at 0
+                    ce_norm[idx] = float(np.clip((s - mean) / std, -2.0, 2.5)) * 0.40
+
+        # 5. Role-intent expansion boost (decoupled from generic query score!)
+        role_boosts, role_sims = self._compute_role_boosts(role, query, texts, doc_vecs)
+
+        # 6. Evidence quality, provenance, temporal validity
+        ev_scores = []
+        final_scores = [0.0] * n
+        trusts = [0.5] * n
+        temp_notes: list[Optional[str]] = [None] * n
+
+        max_fused = max(fused) if max(fused) > 0 else 1.0
+        for i, d in enumerate(docs):
+            ev = assess_evidence(
+                d.get("text", ""),
+                title=d.get("title", ""),
+                date=d.get("date"),
+                provenance=d.get("provenance", "general"),
+                spoofed_ugc=bool(d.get("spoofed_ugc", False)),
+            )
+            ev_scores.append(ev)
+            t_delta, t_note = temporal_score_adjustment(
+                d.get("text", ""), d.get("date"), qt, events=d.get("rule_events")
+            )
+            temp_notes[i] = t_note
+
+            base = (fused[i] / max_fused) * 0.55 + ce_norm[i] + role_boosts[i]
+            # Evidence quality strongly separates measured engineering reports from listicles!
+            ev_adj = (ev.quality - 0.45) * 0.65
+            # Slight boost for exact title / URL / query-token match
+            lock_pen = -0.15 if d.get("locked") else 0.0
+            final_scores[i] = base + ev_adj + t_delta + lock_pen
+
+            # Trust score in 0..1 reflects provenance + evidence + temporal validity + lock honesty
+            tr = 0.25 + 0.60 * ev.quality
+            if t_delta > 0.15:
+                tr = min(0.99, tr + 0.08)
+            elif t_delta < -0.15:
+                tr = max(0.10, tr - 0.15)
+            if d.get("locked"):
+                tr = min(tr, 0.35)
+            trusts[i] = round(max(0.05, min(0.99, tr)), 3)
+
+        # 7. Shingling near-duplicate clustering (copies count once!)
+        dup_counts: dict[int, int] = {}
+        kept = list(range(n))
+        if dedup and n > 1:
+            # Prefer highest evidence+final quality as representative of a duplicate cluster
+            rep_scores = [final_scores[i] + ev_scores[i].quality * 0.3 for i in range(n)]
+            kept, dup_counts = deduplicate_indices([d.get("text", "") for d in docs], rep_scores, threshold=0.58)
+
+        kept.sort(key=lambda i: final_scores[i], reverse=True)
+
+        ranked: list[RankedCandidate] = []
+        for i in kept:
+            ev = ev_scores[i]
+            parts: list[str] = []
+            if docs[i].get("subq_label"):
+                parts.append(str(docs[i]["subq_label"]))
+            if temp_notes[i]:
+                parts.append(temp_notes[i])
+            if role and role.strip() and role_boosts[i] > 0.05:
+                parts.append(f"best fit for {role.strip()[:22]}")
+            if ev.summary and ev.summary != "general source":
+                parts.append(ev.summary)
+            if dup_counts.get(i, 0) > 0:
+                parts.append(f"deduped {dup_counts[i]} cop{'y' if dup_counts[i]==1 else 'ies'}")
+            if docs[i].get("locked"):
+                parts.append("locked (partial)")
+            if not parts:
+                parts.append("best lexical and semantic match")
+            why = clip_chars("; ".join(parts), settings.max_why_chars)
+            ranked.append(
+                RankedCandidate(
+                    index=i,
+                    score=final_scores[i],
+                    trust=trusts[i],
+                    why=why,
+                    dup_count=dup_counts.get(i, 0),
+                    role_sim=role_sims[i],
+                    temporal_note=temp_notes[i],
+                )
+            )
+        return ranked
+
+    def rank_slices(
+        self,
+        query: str,
+        slices: list,
+        *,
+        role: Optional[str] = None,
+        temporal: Optional[QueryTemporal] = None,
+        max_items: int = 8,
+    ) -> list[int]:
+        """Rank slices within a single page for /inspect (hybrid BM25 + dense + cross-encoder + signals)."""
+        n = len(slices)
+        if n == 0:
+            return []
+        if n == 1:
+            return [0]
+        qt = temporal or parse_query_temporal(query)
+        eff_query = f"{query} (for {role})" if role and role.strip() else query
+        texts = [f"{s.title}\n{s.content}" for s in slices]
+
+        bm25 = _bm25_scores(eff_query, texts)
+        rank_lists = [sorted(range(n), key=lambda i: bm25[i], reverse=True)]
+
+        doc_vecs = self.embed_texts(texts) if self._embedder is not None and n <= 160 else None
+        if doc_vecs is not None:
+            q_vec = self.embed_texts([f"Represent this sentence for searching relevant passages: {eff_query}"])
+            if q_vec is not None:
+                dense = (doc_vecs @ q_vec[0]).tolist()
+                rank_lists.append(sorted(range(n), key=lambda i: dense[i], reverse=True))
+
+        fused = _rrf_fuse(rank_lists, n, k=60)
+        order = sorted(range(n), key=lambda i: fused[i], reverse=True)
+        top_k = order[: min(24, n)]
+
+        ce_norm = [0.0] * n
+        if self._reranker is not None and len(top_k) > 1:
+            ce_query = f"As a {role.strip()}, I need: {query}" if role and role.strip() else query
+            ce_scores = self.rerank_pairs(ce_query, [texts[i] for i in top_k])
+            if ce_scores:
+                arr = np.asarray(ce_scores, dtype=np.float32)
+                std = float(np.std(arr)) + 1e-6
+                mean = float(np.mean(arr))
+                for idx, s in zip(top_k, ce_scores):
+                    ce_norm[idx] = float(np.clip((s - mean) / std, -2.0, 2.5)) * 0.45
+
+        role_boosts, _ = self._compute_role_boosts(role, query, texts, doc_vecs)
+        max_f = max(fused) if max(fused) > 0 else 1.0
+        scores = [0.0] * n
+
+        q_low = query.lower()
+        wants_table = bool(re.search(r"\b(?:total|assets|inventories|balance|amount|price|cost|million|thousand|table|row|count|papers?|accepted|property|equipment|cash|revenue|income|liabilities|equity|debt|fiscal|period|ended|rate|latency|percent)\b", q_low))
+        wants_chart = bool(re.search(r"\b(?:chart|graph|plot|trend|series|figure|bar|line)\b", q_low))
+
+        for i, sl in enumerate(slices):
+            base = (fused[i] / max_f) * 0.55 + ce_norm[i] + role_boosts[i]
+            # Provenance guard: spoofed official notices inside UGC must drop sharply!
+            if sl.spoofed_ugc:
+                base -= 0.45
+            elif sl.provenance in {"official", "official-opinion", "measured-report"}:
+                base += 0.10
+            if sl.is_accepted_answer:
+                base += 0.18
+            if wants_table and sl.kind == "table":
+                base += 0.14
+            if wants_chart and sl.kind == "chart":
+                base += 0.18
+            # Temporal validity boost on slice text
+            t_delta, _ = temporal_score_adjustment(sl.content, sl.date, qt)
+            base += t_delta
+            # Boost holding/deciding sentences when query looks like a claim check
+            if re.search(r"\b(?:we\s+hold|we\s+conclude|there\s+is\s+no\s+constitutional\s+right|does\s+not\s+give|must\s+be\s+read\s+in\s+light\s+of|we\s+reject|decline\s+to)\b", sl.content, re.I):
+                if re.search(r"\b(?:claim|support|contradict|opinion|court|decides?|amendment|brief|filing)\b", q_low):
+                    base += 0.25
+            scores[i] = base
+
+        ranked_idx = sorted(range(n), key=lambda i: scores[i], reverse=True)
+        return ranked_idx[:max_items]
+
+
+ranker = HybridRanker()

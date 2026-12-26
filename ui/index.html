@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>X-Ray · agent-search/1</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <span class="flame-dot" aria-hidden="true"></span>
+      <h1 class="brand">agent-search<span class="mono muted">/1</span></h1>
+      <span class="tag">X-RAY</span>
+    </div>
+    <div class="health-strip" id="health-strip" aria-live="polite">
+      <span class="pill muted-pill">Connecting…</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="card command-card" aria-label="Search query controls">
+      <form id="xray-form" class="command-grid">
+        <label class="field field-wide">
+          <span class="label">Query</span>
+          <input id="q-input" name="query" type="text" required placeholder="Ask a factual question, paste a claim to verify, or include an as-of date…" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span class="label">Role <span class="opt">(optional)</span></span>
+          <input id="role-input" name="role" type="text" placeholder="e.g. finance, security, engineer" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span class="label">Direct URL <span class="opt">(skip /find)</span></span>
+          <input id="url-input" name="url" type="url" placeholder="https://…" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span class="label">source.search_url <span class="opt">(optional)</span></span>
+          <input id="source-input" name="search_url" type="url" placeholder="https://…/search" autocomplete="off" />
+        </label>
+        <div class="field action-cell">
+          <button type="submit" id="run-btn" class="btn-primary">Run X-Ray</button>
+        </div>
+      </form>
+      <p class="status-line mono" id="status-line">Enter a query or direct URL to inspect live engine behavior. Zero mock data.</p>
+    </section>
+
+    <section id="error-banner" class="card alert-card hidden" role="alert"></section>
+
+    <section id="results-root" class="hidden">
+      <section class="kpi-strip" aria-label="Token and fetch telemetry">
+        <div class="card kpi">
+          <span class="kpi-label">Full-page tokens</span>
+          <span class="kpi-val mono" id="kpi-full">0</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Selected slice tokens</span>
+          <span class="kpi-val mono accent" id="kpi-slice">0</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Context reduction</span>
+          <span class="kpi-val mono" id="kpi-savings">0%</span>
+        </div>
+        <div class="card kpi">
+          <span class="kpi-label">Fetch path &amp; lock state</span>
+          <span class="kpi-val-sm mono" id="kpi-fetch">—</span>
+        </div>
+      </section>
+
+      <section class="card bar-card" aria-label="Full page vs slice token comparison">
+        <div class="bar-head">
+          <span class="label">Token budget comparison</span>
+          <span class="mono small muted" id="bar-caption">—</span>
+        </div>
+        <div class="bar-track" role="img" aria-label="Token ratio bar">
+          <div class="bar-full">
+            <div class="bar-slice" id="bar-slice"></div>
+          </div>
+        </div>
+        <div class="trace-row" id="trace-row"></div>
+      </section>
+
+      <div class="workspace-grid">
+        <div class="col">
+          <section class="card" id="sources-card">
+            <div class="card-head">
+              <h2>Ranked sources</h2>
+              <span class="mono small muted" id="sources-meta">—</span>
+            </div>
+            <div id="sources-list" class="stack"></div>
+          </section>
+
+          <section class="card hidden" id="multihop-card">
+            <div class="card-head">
+              <h2>Multi-hop coverage</h2>
+              <span class="mono small muted" id="multihop-meta">—</span>
+            </div>
+            <div id="multihop-list" class="stack"></div>
+          </section>
+
+          <section class="card" id="safety-card">
+            <div class="card-head">
+              <h2>Safety &amp; provenance</h2>
+              <span class="mono small muted" id="safety-meta">—</span>
+            </div>
+            <div id="safety-warnings" class="stack"></div>
+            <div id="hidden-box" class="hidden quarantine-box">
+              <div class="label">Stripped hidden text (excluded from ranking)</div>
+              <div id="hidden-list" class="stack"></div>
+            </div>
+            <div id="quoted-box" class="hidden quoted-box">
+              <div class="label">Quoted untrusted text (kept as data)</div>
+              <div id="quoted-list" class="stack"></div>
+            </div>
+          </section>
+        </div>
+
+        <div class="col">
+          <section class="card" id="slices-card">
+            <div class="card-head">
+              <h2>Selected slices</h2>
+              <span class="mono small muted" id="slices-meta">—</span>
+            </div>
+            <div id="slices-list" class="stack"></div>
+          </section>
+
+          <section class="card" id="timeline-card">
+            <div class="card-head">
+              <h2>Temporal rule timeline</h2>
+              <span class="mono small muted" id="timeline-meta">—</span>
+            </div>
+            <div id="timeline-list" class="stack"></div>
+          </section>
+
+          <section class="card" id="charts-card">
+            <div class="card-head">
+              <h2>Extracted charts &amp; data</h2>
+              <span class="mono small muted" id="charts-meta">—</span>
+            </div>
+            <div id="charts-list" class="stack"></div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section class="card recorder-card" id="recorder-card">
+      <div class="card-head">
+        <h2>Flight recorder telemetry</h2>
+        <span class="mono small muted" id="rec-meta">Loading…</span>
+      </div>
+      <div id="rec-stats" class="rec-stats"></div>
+      <div id="rec-recent" class="table-wrap"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
