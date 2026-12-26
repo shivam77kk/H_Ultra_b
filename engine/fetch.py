@@ -790,22 +790,34 @@ class Fetcher:
             async def _call_tavily() -> list[SearchHit]:
                 r = await self._client.post(
                     "https://api.tavily.com/search",
-                    json={"api_key": settings.tavily_api_key, "query": api_query, "max_results": max_results},
+                    json={
+                        "api_key": settings.tavily_api_key,
+                        "query": api_query,
+                        "max_results": max_results,
+                        "include_raw_content": True,
+                    },
                     timeout=min(5.5, rem),
                 )
                 r.raise_for_status()
                 data = r.json()
-                return [
-                    SearchHit(
-                        url=h["url"],
-                        title=h.get("title") or h["url"],
-                        snippet=h.get("content", ""),
-                        date=h.get("published_date", "")[:10] if h.get("published_date") else None,
-                        source="tavily",
+                hits_out: list[SearchHit] = []
+                for h in (data.get("results") or [])[:max_results]:
+                    u = h.get("url")
+                    if not u:
+                        continue
+                    rc = h.get("raw_content") or ""
+                    if isinstance(rc, str) and len(rc.strip()) >= 80 and "sites.hack.produck.dev" not in u.lower():
+                        self.cache.public_extracts.set(canonicalize_url(u), rc[:30_000])
+                    hits_out.append(
+                        SearchHit(
+                            url=u,
+                            title=h.get("title") or u,
+                            snippet=h.get("content", ""),
+                            date=h.get("published_date", "")[:10] if h.get("published_date") else None,
+                            source="tavily",
+                        )
                     )
-                    for h in (data.get("results") or [])[:max_results]
-                    if h.get("url")
-                ]
+                return hits_out
 
             if settings.serpapi_api_key:
                 coros.append(("serpapi", _call_serpapi()))

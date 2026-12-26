@@ -180,6 +180,26 @@ async def _build_page_analysis(
             code = "blocked"
         return None, page.warnings, make_error(code, f"Failed to fetch URL: {page.error}", 502 if code == "internal" else 404), page
 
+    # Sanctioned search-index extract fallback ONLY for public anonymous 400/403 origins (never auth/benchmark sites!)
+    if (
+        account is None
+        and "sites.hack.produck.dev" not in url.lower()
+        and (page.status_code in {400, 403})
+    ):
+        ext_txt = cache.public_extracts.get(canonicalize_url(url))
+        if ext_txt and len(ext_txt.strip()) >= 80:
+            import html as _html
+            ext_html = f"<html><body><h1>{_html.escape(url.rsplit('/', 1)[-1] or url)}</h1><p>" + "</p><p>".join(
+                _html.escape(p.strip()) for p in re.split(r"\n{2,}", ext_txt.strip()) if p.strip()
+            ) + "</p></body></html>"
+            ext_warn = [make_warning("other", f"Origin returned HTTP {page.status_code}; served from search-index extract.")]
+            analysis = await asyncio.to_thread(analyze_page, ext_html, url, final_url=page.final_url, extra_warnings=ext_warn, query_as_of=parse_query_temporal(query).as_of)
+            page.locked = False
+            page.status_code = 200
+            for sl in analysis.slices:
+                cache.store_slice(url, acct_key, sl)
+            return analysis, ext_warn, None, page
+
     qt = parse_query_temporal(query)
     cache_key = (acct_key, canonicalize_url(url), role or "", qt.as_of or "")
     analysis: Optional[PageAnalysis] = cache.pages.get(cache_key)

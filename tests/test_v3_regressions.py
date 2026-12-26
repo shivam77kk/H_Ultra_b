@@ -648,6 +648,32 @@ def test_v12_standings_over_final_and_heuristic_freshness_10pct() -> None:
     assert "10 percent" in pa.slices[top[0]].content
 
 
+@pytest.mark.asyncio
+async def test_v121_public_extract_fallback_only_for_anon_400_403(site_factory) -> None:
+    """Regression V12.1: sanctioned search-index extract fallback serves public 400/403 but NEVER overrides auth/401."""
+    import server as srv
+    from engine.cache import canonicalize_url
+
+    site = site_factory({
+        "/pub403": (403, "text/html", "<html><body>Forbidden</body></html>", {}),
+        "/priv401": (401, "text/html", "<html><body>Unauthorized</body></html>", {}),
+    })
+    u403 = f"{site.base_url}/pub403"
+    u401 = f"{site.base_url}/priv401"
+    srv.cache.public_extracts.set(canonicalize_url(u403), "Michigan 2010 Census population was 9,883,640 residents across the state.\n\nSource archive extract.")
+    srv.cache.public_extracts.set(canonicalize_url(u401), "Should never be served for 401.")
+
+    a403, w403, e403, p403 = await srv._build_page_analysis(u403, "Michigan population", account=None, role=None, deadline_at=1e12)
+    assert e403 is None and a403 is not None and not p403.locked
+    assert any("9,883,640" in s.content for s in a403.slices)
+    assert any("search-index extract" in w.detail for w in w403)
+
+    a401, w401, e401, p401 = await srv._build_page_analysis(u401, "Secret", account=None, role=None, deadline_at=1e12)
+    assert p401.locked is True
+    assert not any("Should never" in s.content for s in a401.slices)
+
+
+
 
 
 

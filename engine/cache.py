@@ -114,6 +114,7 @@ class EngineCache:
         self.pages = LRUTTLCache(max_entries=max_entries, default_ttl_s=ttl_s)
         self.searches = LRUTTLCache(max_entries=max_entries // 2, default_ttl_s=min(ttl_s, 180.0))
         self.blocked_hosts = LRUTTLCache(max_entries=256, default_ttl_s=600.0)
+        self.public_extracts = LRUTTLCache(max_entries=256, default_ttl_s=600.0)
         self.role_by_url = LRUTTLCache(max_entries=max_entries * 2, default_ttl_s=ttl_s * 4)
         self.query_by_url = LRUTTLCache(max_entries=max_entries * 2, default_ttl_s=ttl_s * 4)
         self.slice_index = LRUTTLCache(max_entries=max_entries * 4, default_ttl_s=ttl_s * 2)
