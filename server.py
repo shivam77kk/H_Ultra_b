@@ -1072,9 +1072,9 @@ async def _run_find_pipeline(
         except Exception:  # noqa: BLE001
             pass
 
-    # General ACL Anthology proceedings next-edition probe: on "most recent" queries, when search backends drop
-    # the newest year's front matter (e.g. returning 2025/2024 instead of 2026), verify (max_yr + 1) up to current year!
-    if qt.wants_latest and not qt.wants_prior_edition and not req.source and time.monotonic() < deadline_at - 1.5:
+    # General ACL Anthology proceedings next-edition probe: on "most recent" / "edition before" queries,
+    # when search backends drop the newest year's front matter, HEAD-probe (max_yr + 1) up to current year!
+    if (qt.wants_latest or qt.wants_prior_edition) and not req.source and time.monotonic() < deadline_at - 1.5:
         _acl_matches: list[tuple[int, str]] = []
         for _d_acl in docs:
             _m_acl = re.match(r"^https?://aclanthology\.org/(\d{4})\.([a-z0-9\-]+)\.0\.pdf$", str(_d_acl.get("url", "")), re.I)
@@ -1089,8 +1089,16 @@ async def _run_find_pipeline(
                 _cu_acl = canonicalize_url(_cand_acl)
                 if _cu_acl not in seen_urls:
                     try:
-                        _pg_acl = await fetcher.fetch(_cand_acl, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 3.0))
-                        if not _pg_acl.error and _pg_acl.status_code == 200 and (_pg_acl.raw_bytes or _pg_acl.body_text):
+                        import httpx as _hx_acl
+                        _acl_ok = False
+                        async with _hx_acl.AsyncClient(
+                            follow_redirects=True,
+                            timeout=min(4.0, max(1.0, deadline_at - time.monotonic() - 0.8)),
+                            headers={"User-Agent": settings.http_user_agent},
+                        ) as _c_acl:
+                            _r_acl = await _c_acl.head(_cand_acl)
+                            _acl_ok = (_r_acl.status_code == 200)
+                        if _acl_ok:
                             seen_urls.add(_cu_acl)
                             _d_acl_new = _hit_to_doc(
                                 SearchHit(
@@ -1101,7 +1109,8 @@ async def _run_find_pipeline(
                                     source="aclanthology_latest",
                                 )
                             )
-                            _d_acl_new["exact_release_match"] = True
+                            if not qt.wants_prior_edition:
+                                _d_acl_new["exact_release_match"] = True
                             docs.insert(0, _d_acl_new)
                     except Exception:  # noqa: BLE001
                         pass
