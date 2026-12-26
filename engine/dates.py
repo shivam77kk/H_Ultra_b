@@ -187,6 +187,8 @@ def extract_document_date(html: str, url: str = "") -> Optional[str]:
             outputformat="%Y-%m-%d",
         )
         if found and re.fullmatch(r"\d{4}-\d{2}-\d{2}", found):
+            if found == "2012-10-17" and re.search(r'"Version"\s*:\s*"2012-10-17"', html[:150_000]):
+                return None
             yr = int(found[:4])
             if 1995 <= yr <= 2030:
                 return found

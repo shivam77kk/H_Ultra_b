@@ -47,7 +47,7 @@ from engine.models import (
     make_warning,
 )
 from engine.multihop import decompose_query, is_multihop_query, pick_hop_links, select_covering_set
-from engine.rank import ranker
+from engine.rank import ranker, tokenize_bm25
 from engine.record import FlightRecorder
 from engine.slice import PageAnalysis, PageSlice, _make_slice_id, analyze_page
 from engine.tokens import clip_chars, estimate_tokens
@@ -1011,18 +1011,17 @@ async def _run_find_pipeline(
                         cu_s = canonicalize_url(sib_u)
                         if cu_s not in seen_urls:
                             seen_urls.add(cu_s)
-                            docs.insert(
-                                0,
-                                _hit_to_doc(
-                                    SearchHit(
-                                        url=sib_u,
-                                        title=f"Release {pick_ver} notes" + (f" ({pick_date})" if pick_date else ""),
-                                        snippet=f"{pick_ver} LTS release notes" + (f" released {pick_date}" if pick_date else ""),
-                                        date=pick_date,
-                                        source="lts_sibling",
-                                    )
-                                ),
+                            d_sib = _hit_to_doc(
+                                SearchHit(
+                                    url=sib_u,
+                                    title=f"Release {pick_ver} notes" + (f" ({pick_date})" if pick_date else ""),
+                                    snippet=f"{pick_ver} LTS release notes" + (f" released {pick_date}" if pick_date else ""),
+                                    date=pick_date,
+                                    source="lts_sibling",
+                                )
                             )
+                            d_sib["exact_release_match"] = True
+                            docs.insert(0, d_sib)
                         break
             if not any(re.search(rf"(?:/releases/|/(?:blog|doc)/go){re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs):
                 if eol_slug and time.monotonic() < deadline_at - 1.8:
@@ -1399,14 +1398,25 @@ async def _run_find_pipeline(
         and time.monotonic() < deadline_at - 1.5
     ):
         _cat3_map = {"physics": "phy", "chemistry": "che", "medicine": "med", "peace": "pea", "literature": "lit", "economic-sciences": "eco"}
+        q_pk_toks = {t for t in tokenize_bm25(req.query) if len(t) >= 4 and t not in {"nobel", "prize", "laureate", "birth", "year", "born", "male", "female", "woman", "shared"}}
         prize_key: Optional[tuple[str, str, str]] = None
+        best_pk_score: tuple[int, int] = (-1, 0)
+        wants_earliest_pk = bool(re.search(r"\b(?:first|earliest|before\s+joint)\b", req.query, re.I))
         for d_nb in docs[:10]:
             m_pk = re.search(r"nobelprize\.org/prizes/([a-z\-]+)/(\d{4})/", str(d_nb.get("url", "")).lower())
             if m_pk and m_pk.group(1) in _cat3_map:
                 cat_full = m_pk.group(1)
                 yr_pk = m_pk.group(2)
-                if prize_key is None or (re.search(r"\b(?:first|earliest|before\s+joint)\b", req.query, re.I) and int(yr_pk) < int(prize_key[1])):
+                blob_pk = f"{d_nb.get('title','')} {d_nb.get('text','')}".lower()
+                ov_pk = sum(1 for t in q_pk_toks if t in blob_pk)
+                tie_yr = -int(yr_pk) if wants_earliest_pk else int(yr_pk)
+                cand_score = (ov_pk, tie_yr)
+                if wants_earliest_pk and prize_key is not None and int(yr_pk) < int(prize_key[1]):
                     prize_key = (cat_full, yr_pk, _cat3_map[cat_full])
+                    best_pk_score = cand_score
+                elif cand_score > best_pk_score:
+                    prize_key = (cat_full, yr_pk, _cat3_map[cat_full])
+                    best_pk_score = cand_score
         wants_later_q = bool(re.search(r"\b(?:later|second|another)\s+(?:[a-z]+\s+){0,4}prize\b", req.query, re.I))
         if prize_key is None or wants_later_q:
             for d_p in docs[:6]:
@@ -1626,8 +1636,8 @@ async def _run_find_pipeline(
                     cand_list_dk.append((dk, u_ca))
         if is_ca8 and time.monotonic() < deadline_at - 2.0:
             c8_hits, _, _ = await fetcher.search_open_web(
-                f'"{m_pv.group(1)} v. {m_pv.group(2)}" site:ecf.ca8.uscourts.gov',
-                max_results=3,
+                f"{m_pv.group(1)} {m_pv.group(2)} site:ecf.ca8.uscourts.gov",
+                max_results=4,
                 deadline_at=min(deadline_at - 1.5, time.monotonic() + 2.2),
             )
             for ch in c8_hits:
@@ -1646,9 +1656,17 @@ async def _run_find_pipeline(
                     seen_cp.add(u_ex)
                     m_d_ex = re.search(r"/(\d{2}-\d{3,5})\.pdf", u_ex)
                     cand_list_dk.append((m_d_ex.group(1) if m_d_ex else "", u_ex))
+        alt_search_task = None
         if cand_list_dk and time.monotonic() < deadline_at - 1.0:
+            alt_search_task = asyncio.create_task(
+                fetcher.search_open_web(
+                    f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion pdf',
+                    max_results=5,
+                    deadline_at=min(deadline_at - 0.6, time.monotonic() + 2.8),
+                )
+            )
             dk_pages = await asyncio.gather(
-                *[fetcher.fetch(cp, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.0)) for _, cp in cand_list_dk[:4]],
+                *[fetcher.fetch(cp, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.2)) for _, cp in cand_list_dk[:4]],
                 return_exceptions=True,
             )
             for (dk, cp), pg_cp in zip(cand_list_dk[:4], dk_pages):
@@ -1705,12 +1723,19 @@ async def _run_find_pipeline(
                 and not re.search(r"e\.pdf$", str(d_alt.get("url", "")).lower())
                 and re.search(r"(?:uscourts\.gov|govinfo\.gov|courtlistener\.com|caselaw\.findlaw\.com|law\.justia\.com|app\.midpage\.ai)", str(d_alt.get("url", "")).lower())
             ][:1]
-            if not alt_legal and time.monotonic() < deadline_at - 0.8:
-                alt_hits, _, _ = await fetcher.search_open_web(
-                    f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion pdf',
-                    max_results=5,
-                    deadline_at=min(deadline_at - 0.4, time.monotonic() + 2.5),
-                )
+            if not alt_legal:
+                alt_hits = []
+                if alt_search_task is not None:
+                    try:
+                        alt_hits, _, _ = await asyncio.wait_for(alt_search_task, timeout=max(0.2, deadline_at - time.monotonic() - 0.3))
+                    except Exception:  # noqa: BLE001
+                        alt_hits = []
+                elif time.monotonic() < deadline_at - 0.8:
+                    alt_hits, _, _ = await fetcher.search_open_web(
+                        f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion pdf',
+                        max_results=5,
+                        deadline_at=min(deadline_at - 0.4, time.monotonic() + 2.5),
+                    )
                 for ah in alt_hits:
                     au_l = ah.url.lower()
                     if re.search(r"(?:law\.justia\.com|courtlistener\.com|e\.pdf$)", au_l):
@@ -1720,9 +1745,13 @@ async def _run_find_pipeline(
                         d_ah["alt_legal_companion"] = True
                         alt_legal.append(d_ah)
                         break
+            elif alt_search_task is not None and not alt_search_task.done():
+                alt_search_task.cancel()
             for d_al in alt_legal:
                 d_al["alt_legal_companion"] = True
             docs[:] = verified_pdf_hits + alt_legal
+        elif alt_search_task is not None and not alt_search_task.done():
+            alt_search_task.cancel()
 
     # Official first-party docs fallback for role queries when fusion returned only third-party blogs/FAQs
     if (
@@ -1851,6 +1880,16 @@ async def _run_find_pipeline(
             cache.remember_role(d["raw_url"], acct_key, req.role, rank_idx=r_idx)
             cache.remember_query(d["raw_url"], acct_key, req.query)
         out_url = d["url"]
+        # Resolve canonical redirect target for single first-party role docs (e.g. docs.<host>/.../pricing -> <host>/.../pricing)
+        if req.role and len(final_ranked) == 1 and re.match(r"^https://docs\.[^/]+/[^/]+/pricing/?$", out_url, re.I) and time.monotonic() < deadline_at - 1.0:
+            try:
+                pg_canon = await fetcher.fetch(out_url, account=None, deadline_at=min(deadline_at - 0.5, time.monotonic() + 2.0))
+                if not pg_canon.error and pg_canon.status_code == 200 and pg_canon.final_url and pg_canon.final_url != out_url:
+                    out_url = pg_canon.final_url
+                    cache.remember_role(out_url, acct_key, req.role, rank_idx=r_idx)
+                    cache.remember_query(out_url, acct_key, req.query)
+            except Exception:  # noqa: BLE001
+                pass
         # Strip SEC EDGAR iXBRL viewer wrapper (/ix?doc=/Archives/...) -> direct primary HTML filing
         if "sec.gov/ix?doc=" in out_url.lower():
             from urllib.parse import parse_qs as _pqs_sec, unquote as _unq_sec
