@@ -264,6 +264,8 @@ class HybridRanker:
                 return True
             if "/ussc_pro_" in u:
                 return True
+            if re.search(r"(?:[-_]errata[-_/]|/erratum)", u) and re.search(r"\b(?:\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+|majority\s+opinion|v\.\s+[a-z])\b", q_low_d):
+                return True
             if is_10k_q and (
                 re.search(r"(?:10[-_]?q|/quarterly(?:/|$|\?)|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings|-index\.html?|-index-headers\.html)", u)
                 or re.search(r"\b(?:form\s+10[- ]?q|\b10[- ]?q\b|quarterly\s+report|unaudited|quarter\s+ended|three\s+months\s+ended|nine\s+months\s+ended)\b", t)
@@ -344,8 +346,7 @@ class HybridRanker:
         unblocked_only = [i for i in (clean_orig or list(range(n))) if not docs[i].get("blocked_host")]
         if unblocked_only:
             clean_orig = unblocked_only
-        # Official RFC isolation: when >=1 official RFC/IETF/IANA source exists on an "RFC NNNN" query,
-        # drop third-party blog/tutorial explainers AND datatracker metadata stubs (prevents wrong_source on A1-25!)
+        # Prefer HTML/XHTML RFC & clean non-PDF canonical pages over RFC PDFs when both exist
         m_rfc_iso = re.search(r"\brfc\s+(\d{3,5})\b", q_low_d)
         if m_rfc_iso:
             want_r = m_rfc_iso.group(1)
@@ -355,7 +356,27 @@ class HybridRanker:
                 and "datatracker.ietf.org/doc/" not in str(docs[i].get("url", "")).lower()
             ]
             if prim_rfc:
-                clean_orig = prim_rfc
+                html_rfc = [i for i in prim_rfc if not str(docs[i].get("url", "")).lower().split("?")[0].endswith(".pdf")]
+                clean_orig = html_rfc or prim_rfc
+        # On "LTS series" release queries, drop non-LTS feature releases (e.g. /releases/6.0/) when LTS siblings exist!
+        if re.search(r"\blts\s+series\b|\blts\b", q_low_d) and re.search(r"\brelease", q_low_d):
+            lts_docs = [
+                i for i in (clean_orig or list(range(n)))
+                if re.search(r"\blts\b|long[- ]term\s+support", f"{docs[i].get('title','')} {docs[i].get('text','')}".lower())
+                and not re.search(r"/releases/?$", str(docs[i].get("url", "")).lower())
+            ]
+            if lts_docs:
+                clean_orig = lts_docs
+        # On "YYYY Canadian/US census" queries, prefer exact-year census page over multi-year overview tables!
+        m_cen_iso = re.search(r"\b(20\d{2})\s+(canadian|united\s+states|u\.s\.)\s+census\b", q_low_d)
+        if m_cen_iso:
+            cy_s = m_cen_iso.group(1)
+            exact_cen = [
+                i for i in (clean_orig or list(range(n)))
+                if cy_s in str(docs[i].get("url", "")).lower() or cy_s in str(docs[i].get("title", "")).lower()
+            ]
+            if exact_cen:
+                clean_orig = exact_cen
         # On "medal table" queries, drop general event overview articles when a dedicated medal_table page exists
         if "medal table" in q_low_d:
             mt_only = [i for i in (clean_orig or list(range(n))) if "medal_table" in str(docs[i].get("url", "")).lower() or "/medals" in str(docs[i].get("url", "")).lower()]
@@ -503,11 +524,11 @@ class HybridRanker:
                 if found_rfcs and want_rfc not in found_rfcs:
                     src_adj -= 1.50
                 elif re.search(rf"/rfc/rfc{want_rfc}(?:\.html|#|\?|$)", url_l):
-                    src_adj += 1.05
+                    src_adj += 1.45
                     if not url_l.split("?")[0].endswith(".pdf"):
-                        src_adj += 0.45  # prefer full HTML RFC over truncated PDF
+                        src_adj += 1.25  # strongly prefer clean HTML RFC over heavy/broken-font PDF
                 elif re.search(rf"/rfc/rfc{want_rfc}\.pdf", url_l):
-                    src_adj += 0.65
+                    src_adj += 0.35
                 elif "github.com/" in url_l or "/doc/rfc" in url_l:
                     src_adj -= 0.45
             m_pep_q = re.search(r"\bpep\s+0*(\d{3,4})\b", q_low_d)
