@@ -1986,7 +1986,7 @@ async def _run_find_pipeline(
         kept_docs = [docs[rc.index] for rc in ranked]
         kept_scores = [rc.score for rc in ranked]
         chosen_pos, labels, coverage_report = select_covering_set(
-            kept_docs, kept_scores, sub_qs, max_results=max(settings.default_find_results, min(5, len(sub_qs) + 1))
+            kept_docs, kept_scores, sub_qs, max_results=max(settings.default_find_results, min(6, len(sub_qs) + 2))
         )
         if chosen_pos and re.search(r"\b(?:namesake|named\s+(?:for|after))\b", req.query, re.I) and not re.search(r"\b(?:birth|born|biography)\b", req.query, re.I):
             top_d0 = docs[ranked[0].index]
@@ -2032,12 +2032,7 @@ async def _run_find_pipeline(
             elif is_claim_check_query(req.query):
                 limit = min(2, len(ranked))
             elif "/archives/edgar/data/" in top_u and re.search(r"\b(?:10-k|annual\s+report|balance\s+sheet)\b", req.query, re.I):
-                limit = min(2, len(ranked))
-            elif (
-                re.search(r"\b(?:birth\s+year|born|dedication\s+year|dedicated|namesake|named\s+(?:for|after)|launch\s+year)\b", req.query, re.I)
-                and re.search(r"(?:en\.wikipedia\.org/wiki/|\.(?:gov|edu)(?:/|$))", top_u)
-            ):
-                limit = min(2, len(ranked))
+                limit = min(3, len(ranked))
             elif len(ranked) >= 3:
                 limit = 3
             else:
@@ -2071,13 +2066,6 @@ async def _run_find_pipeline(
             u_norm = re.sub(r"(/archives/edgar/data/)0+(\d+/)", r"\1\2", u_norm, flags=re.I)
             if u_norm in seen_rfc_urls:
                 continue
-            # Collapse duplicate files inside the same SEC EDGAR filing accession (e.g. ibm-20231231.htm + ibm-20231231_d2.htm)
-            m_acc = re.search(r"/archives/edgar/data/\d+/(\d{18})/", u_norm, flags=re.I)
-            if m_acc:
-                acc_id = m_acc.group(1)
-                if acc_id in seen_edgar_acc:
-                    continue
-                seen_edgar_acc.add(acc_id)
             seen_rfc_urls.add(u_norm)
             dedup_ranked.append(rc)
         final_ranked = dedup_ranked[:limit]

@@ -348,8 +348,8 @@ class HybridRanker:
                 if re.search(r"/releaselog/\d+_\d+_[1-9]\d*\.html", u):
                     return True
             if is_10k_q and target_fy and "/archives/edgar/data/" in u:
-                # Filter SEC comment letters (filename1.htm/pdf), XBRL stubs (R1.htm), raw .txt, Form S-8, and Exhibit 31/32 (including ex31_1/ex31_2)!
-                if re.search(r"(?:/filename\d+\.(?:html?|pdf)$|/r\d{1,3}\.html?$|\.txt(?:\?|$)|ds8\.html?$|s[-_]?8\.html?|(?:x|-)exhibit[-_]?\d+|exhibit[-_]?(?:3[12]|10|21|23)|[-_]ex\d{1,2}[_-]\d+\.html?$)", u):
+                # Filter SEC comment letters (filename1.htm/pdf), XBRL stubs (R1.htm), raw .txt, Form S-8, and Exhibit 31/32 (including ex31_1/ex32110k082921)!
+                if re.search(r"(?:/filename\d+\.(?:html?|pdf)$|/r\d{1,3}\.html?$|\.txt(?:\?|$)|ds8\.html?$|s[-_]?8\.html?|(?:x|-)exhibit[-_]?\d+|exhibit[-_]?(?:3[12]|10|21|23)|[-_]ex\d{1,2}[_-]\d+\.html?$|ex3[12]\d*10[kq]?\d*\.html?$)", u):
                     return True
                 m_a = re.search(r"/000\d{7}(\d{2})\d{6}/", u)
                 if m_a and abs((2000 + int(m_a.group(1))) - target_fy) >= 2:
@@ -1633,9 +1633,9 @@ class HybridRanker:
                         c_low_fm,
                     )
                 )
-                if has_total_stats and "in total, there are" in c_low_fm and re.search(r"acceptance\s+rate|unique\s+submissions", c_low_fm):
+                if has_total_stats and re.search(r"\boverall,\s+we\s+received\b", c_low_fm):
                     base += 12.50
-                elif has_total_stats and re.search(r"\boverall,\s+we\s+received\b", c_low_fm):
+                elif has_total_stats and "in total, there are" in c_low_fm and re.search(r"acceptance\s+rate|unique\s+submissions|papers?\s+accepted\s+to\s+the\s+main\s+conference", c_low_fm):
                     base += 11.00
                 elif has_total_stats:
                     base += 10.00

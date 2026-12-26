@@ -118,3 +118,38 @@ def test_v54_large_html_emits_partial_safety_warning():
     assert len(big_html) > 12_000_000
     rep = sanitize_html(big_html)
     assert any(w.code == "partial" and ">12 MB" in w.detail for w in rep.warnings)
+
+
+def test_v55_edgar_exhibit_32_filtered_and_4line_markdown_preserved():
+    from engine.slice import _fast_large_html_slices
+
+    r = HybridRanker()
+    docs = [
+        {
+            "url": "https://www.sec.gov/Archives/edgar/data/909832/000090983221000014/costex32110k082921.htm",
+            "title": "Section 906 Certification",
+            "text": "Form 10-K certification for fiscal year ended August 29, 2021 total assets",
+            "date": None,
+        },
+        {
+            "url": "https://www.sec.gov/Archives/edgar/data/909832/000090983221000014/cost-20210829.htm",
+            "title": "Form 10-K Annual Report",
+            "text": "Consolidated Balance Sheets total assets August 29, 2021 in millions",
+            "date": "2021-08-29",
+        },
+    ]
+    ranked = r.rank_documents("Costco FY2021 Form 10-K Consolidated Balance Sheets total assets", docs)
+    assert len(ranked) == 1
+    assert docs[ranked[0].index]["url"].endswith("cost-20210829.htm")
+
+    big_tbl = (
+        "<html><head><title>10-K</title></head><body>"
+        "<table><tr><th>Item</th><th>2023</th><th>2022</th></tr>"
+        "<tr><td>Goodwill</td><td>67,886</td><td>67,524</td></tr>"
+        "<tr><td>Total current assets</td><td>184,257</td><td>169,684</td></tr></table>"
+        "</body></html>"
+    )
+    sl = _fast_large_html_slices(big_tbl, "https://www.sec.gov/Archives/edgar/data/789019/msft-20230630.htm", "2023-06-30", "(in millions)")
+    assert sl
+    assert "| --- |" in sl[0].content
+    assert "| Goodwill |" in sl[0].content or "| Item |" in sl[0].content

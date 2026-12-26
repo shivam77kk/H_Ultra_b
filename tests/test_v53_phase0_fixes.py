@@ -45,8 +45,8 @@ def test_v53_proceedings_total_beats_theme_track_subset_and_general_chair():
         ),
     ]
     order = r.rank_slices("most recent ACL main conference proceedings front matter: papers accepted", slices)
-    assert slices[order[0]].slice_id == "total"
-    assert slices[order[1]].slice_id == "p5"
+    assert slices[order[0]].slice_id == "p5"
+    assert slices[order[1]].slice_id == "total"
     assert slices[order[-1]].slice_id in {"subset", "gc"}
 
 

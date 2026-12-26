@@ -924,7 +924,15 @@ def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ix
                             seen_pair.add(p)
                             keep_cols.append((h_clean, val))
             if keep_cols:
-                content = f"{meta}\n" + " | ".join(f"{h}: {v}" for h, v in keep_cols)
+                content = (
+                    f"{meta}\n| "
+                    + " | ".join(h for h, _ in keep_cols)
+                    + " |\n| "
+                    + " | ".join("---" for _ in keep_cols)
+                    + " |\n| "
+                    + " | ".join(v for _, v in keep_cols)
+                    + " |"
+                )
             else:
                 content = meta
             slices.append(
