@@ -10,6 +10,7 @@ Complete technical documentation for the `agent-search/1` search engine (Hack th
 | [API_CONTRACT.md](API_CONTRACT.md) | Official `agent-search/1` HTTP contract, exact request/response schemas, byte & time caps, `warnings[]` & `error` codes, `account` handling & redaction rules, plus internal X-Ray/health/corpus endpoints. |
 | [FAILURE_CLASSES.md](FAILURE_CLASSES.md) | How the engine handles each failure class (`1, 2, 3, 4, 5, 6, 7, 9, 10`) using general rules — exact mechanisms, edge cases, and linked pytest coverage. |
 | [OPERATIONS.md](OPERATIONS.md) | Installation, complete `.env` reference, running `run-benchmark.sh` (`check`, `practice`, `final`, `RESUME`), flight recorder format, offline `scripts/replay.py`, startup benchmarking, X-Ray UI usage, and the post-practice-run debug loop. |
+| [SUBMISSION.md](SUBMISSION.md) | Final hand-in package: verified 150–200 word project description, deliverables checklist, demo video guide, `r50-48-672t` vs `r45-best-49` comparison, and honest limits. |
 
 ## Related Top-Level Files
 
