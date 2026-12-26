@@ -563,10 +563,16 @@ def analyze_pdf(
         meta = doc.metadata or {}
         if meta.get("title"):
             doc_title = clip_chars(str(meta["title"]), 140)
-        for dk in ("modDate", "creationDate"):
+        # Prefer creationDate over modDate so republished legal/archive PDFs don't stamp a later upload year
+        for dk in ("creationDate", "modDate"):
             dv = str(meta.get(dk) or "")
             m_d = re.search(r"D:(\d{4})(\d{2})(\d{2})", dv)
             if m_d:
+                cand_yr = int(m_d.group(1))
+                m_q_yr = re.search(r"\((\d{4})\)", query or "")
+                if m_q_yr and abs(cand_yr - int(m_q_yr.group(1))) >= 2 and re.search(r"\b(?:v\.|u\.s\.|f\.\d+d|opinion)\b", query or "", re.I):
+                    # Archive republish date diverges from cited opinion year; try next metadata key or leave null
+                    continue
                 doc_date = f"{m_d.group(1)}-{m_d.group(2)}-{m_d.group(3)}"
                 break
 
@@ -611,7 +617,7 @@ def analyze_pdf(
         _pdf_t0 = _t_pdf.monotonic()
         for p_idx in page_indices:
             _pdf_elapsed = _t_pdf.monotonic() - _pdf_t0
-            if _pdf_elapsed > 6.5 and slices:
+            if _pdf_elapsed > 4.0 and slices:
                 from engine.models import make_warning
                 warnings.append(make_warning("partial", f"PDF parsing capped at {p_idx}/{len(page_indices)} pages within budget."))
                 break

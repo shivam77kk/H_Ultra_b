@@ -326,10 +326,21 @@ class Fetcher:
             headers["Cookie"] = account.cookie.strip()
 
         eff_timeout = min(timeout_s or settings.fetch_timeout_s, settings.call_deadline_s)
+        wall_end = time.monotonic() + eff_timeout
+        host_low = (urlsplit(url).hostname or "").lower()
+        if "sec.gov" in host_low:
+            # Gentle per-host pacing so burst 10-K requests avoid SEC automated 403 rate limits
+            last_sec = getattr(self, "_sec_last_req_ts", 0.0)
+            wait_sec = max(0.0, 0.22 - (time.monotonic() - last_sec))
+            if wait_sec > 0:
+                await asyncio.sleep(wait_sec)
+            self._sec_last_req_ts = time.monotonic()
         async with self._client.stream("GET", url, headers=headers, timeout=eff_timeout) as resp:
             chunks: list[bytes] = []
             total = 0
             async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                if time.monotonic() >= wall_end:
+                    raise httpx.ReadTimeout("Streaming download exceeded wall-clock budget")
                 chunks.append(chunk)
                 total += len(chunk)
                 if total >= settings.max_fetch_bytes:
@@ -475,8 +486,9 @@ class Fetcher:
                 trace.append("http")
                 try:
                     rem = max(1.5, eff_deadline - time.monotonic())
-                    is_large_doc = bool(re.search(r"(?:\.pdf(?:\?|$)|/archives/edgar/data/)", url.lower()))
-                    http_to = min(settings.fetch_timeout_s if is_large_doc else 7.0, rem)
+                    is_pdf_url = bool(re.search(r"\.pdf(?:\?|$)", url.lower()))
+                    is_edgar = "/archives/edgar/data/" in url.lower()
+                    http_to = min(10.0 if is_edgar else (6.0 if is_pdf_url else 7.0), rem)
                     status, final_url, ctype, body, hdrs, raw_bytes = await self._http_get(
                         url, account=account, timeout_s=http_to
                     )
@@ -777,7 +789,7 @@ class Fetcher:
                 for item in data.get("results") or []:
                     rc = item.get("raw_content") or ""
                     if isinstance(rc, str) and len(rc.strip()) >= 80:
-                        rc = rc[:120_000]
+                        rc = rc[:600_000]
                         self.cache.public_extracts.set(canonicalize_url(url), rc)
                         return rc
                 return None

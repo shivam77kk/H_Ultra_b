@@ -745,7 +745,7 @@ class HybridRanker:
                     if m_yr_p:
                         all_yrs = sorted({int(m.group(1)) for d0 in docs for m in re.finditer(r"/(20\d{2})\.acl-long\.0", str(d0.get("url", "")).lower())}, reverse=True)
                         cur_yr = int(m_yr_p.group(1))
-                        want_yr = all_yrs[1] if (re.search(r"\b(?:before\s+the\s+most\s+recent|previous|prior)\b", q_low_d) and len(all_yrs) >= 2) else (all_yrs[0] if all_yrs else cur_yr)
+                        want_yr = all_yrs[1] if (re.search(r"\b(?:before\s+the\s+most\s+recent|edition\s+before|preceding|previous|prior)\b", q_low_d) and len(all_yrs) >= 2) else (all_yrs[0] if all_yrs else cur_yr)
                         if cur_yr == want_yr:
                             src_adj += 1.80
                         else:
@@ -804,9 +804,11 @@ class HybridRanker:
                     src_adj -= 2.20
                 elif re.search(r"/topic/", url_l) and not has_bio_date:
                     src_adj -= 3.20
-                if re.search(r"(?:parametric-architecture\.com|humansofhistory\.com|extime\.com)", url_l):
+                if re.search(r"(?:parametric-architecture\.com|humansofhistory\.com|extime\.com|npplan\.com)", url_l):
                     src_adj -= 2.80
-                if re.search(r"(?:worldatlas\.com|/rivers/|wikipedia\.org/wiki/[^/]*_river$|wikipedia\.org/wiki/[^/]*_university$)", url_l) and re.search(r"\b(?:explorer|birth|born|biography)\b", q_low_d):
+                if re.search(r"wikipedia\.org/wiki/(?:ag_[a-z]+|[^/]*_river$|[^/]*_university$)", url_l) and re.search(r"\b(?:explorer|birth|born|biography|named\s+for|namesake)\b", q_low_d):
+                    src_adj -= 6.00
+                if re.search(r"(?:worldatlas\.com|/rivers/)", url_l) and re.search(r"\b(?:explorer|birth|born|biography)\b", q_low_d):
                     src_adj -= 6.00
                 if re.search(r"wikipedia\.org/wiki/[^/]*(?:pyramid|tower|bridge|museum|palace|observatory|statue|cathedral)", url_l) and not has_bio_date:
                     src_adj -= 5.00
@@ -963,6 +965,8 @@ class HybridRanker:
                     src_adj += 3.60  # canonical clean HTML majority opinion
                 elif "/supremecourt/text/" in url_l:
                     src_adj += 1.80
+                elif re.search(r"tile\.loc\.gov/.*/usrep\d+/", url_l):
+                    src_adj += 3.30  # official U.S. Reports PDF from Library of Congress
                 elif re.search(r"(?:/ll/usrep/|/usrep\d+/)", url_l):
                     src_adj += 0.80
                 elif re.search(r"(?:law\.justia\.com|app\.midpage\.ai|courtlistener\.com|caselaw\.findlaw\.com)", url_l):
@@ -971,8 +975,33 @@ class HybridRanker:
                     src_adj -= 0.65
             if re.search(r"(?:^https?://[^/]*\.github\.io/footnote/|/datasets/[^/]+/financebench|edgar-online\.com)", url_l):
                 src_adj -= 0.48
-            if re.search(r"^https?://(?:developers|docs|reference|api)\.", url_l):
-                src_adj += 0.28
+            is_vendor_blog = bool(re.search(r"(?:/blogs?/|://blog\.)", url_l))
+            is_first_party_doc = bool(
+                not is_vendor_blog
+                and (
+                    re.search(r"^https?://(?:developers|docs|reference|api)\.", url_l)
+                    or re.search(r"^https?://(?:aws\.amazon\.com/|cloud\.google\.com/(?:run|docs)|azure\.microsoft\.com/|www\.cloudflare\.com/)", url_l)
+                )
+            )
+            if is_first_party_doc:
+                src_adj += 2.60 if (role and role.strip()) else 0.28
+            elif role and role.strip() and is_vendor_blog:
+                if any(
+                    not re.search(r"(?:/blogs?/|://blog\.)", str(d0.get("url", "")).lower())
+                    and (
+                        re.search(r"^https?://(?:developers|docs|reference|api)\.", str(d0.get("url", "")).lower())
+                        or re.search(r"^https?://(?:aws\.amazon\.com/|cloud\.google\.com/(?:run|docs)|azure\.microsoft\.com/)", str(d0.get("url", "")).lower())
+                    )
+                    for d0 in docs
+                ):
+                    src_adj -= 2.80
+            elif role and role.strip() and re.search(r"(?:/pricing|/limits|/security|/cost|/faq)", url_l):
+                if any(
+                    re.search(r"^https?://(?:developers|docs|reference|api)\.", str(d0.get("url", "")).lower())
+                    or re.search(r"^https?://(?:aws\.amazon\.com/|cloud\.google\.com/(?:run|docs)|azure\.microsoft\.com/)", str(d0.get("url", "")).lower())
+                    for d0 in docs
+                ):
+                    src_adj -= 2.20
             if re.search(r"\.(?:gov|edu)(?:/|$)", url_l):
                 src_adj += 0.12
             if re.search(r"(?:/study-notes/|/document/\d+/|study\s+notes|uploaded\s+by|answer\s+key|flashcard)", f"{url_l} {t_low}"):
@@ -1002,6 +1031,9 @@ class HybridRanker:
             if re.search(r"\b(?:10-k|annual\s+report)\b", q_low_d):
                 if re.search(r"(?:10[-_]?q|fy[-_]?\d{4}[-_]?q[1-3]|/q[1-3]\d{2}|/20\d{2}/q[1-3]|q[1-3]2\d_ea|earnings)", url_l):
                     src_adj -= 0.48
+                # SEC comment/correspondence letters live under /0000000000.../*.pdf — never treat as Form 10-K!
+                if re.search(r"(?:/0000000000\d+/|filename\d+\.pdf|letter\.pdf)", url_l) or "letter.pdf" in t_low:
+                    src_adj -= 5.00
                 if target_fy and "/archives/edgar/data/" in url_l:
                     m_acc = re.search(r"/000\d{7}(\d{2})\d{6}/", url_l)
                     if m_acc:
@@ -1297,6 +1329,8 @@ class HybridRanker:
             if target_fy_s and sl.kind == "table":
                 hdr_lines = sl.content.split("\n")[:3]
                 hdr_txt = " ".join(hdr_lines)
+                if re.search(r"\|\s*page\s*\|", hdr_txt.lower()) and "page" not in q_low:
+                    base -= 4.50
                 hdr_yrs = set(re.findall(r"\b(?:19|20)\d{2}\b", hdr_txt))
                 if target_fy_s in hdr_yrs:
                     base += 1.00
@@ -1309,6 +1343,13 @@ class HybridRanker:
                 base += 0.10
             if sl.is_accepted_answer:
                 base += 0.18
+            # On biography / birth-year queries, favor lead lifespan paragraph over Later life / Legacy / Death sections
+            if re.search(r"\b(?:birth\s+year|date\s+of\s+birth|when\s+was\s+.{2,40}\s+born|born\b|biography)\b", q_low) and not re.search(r"\b(?:death|died|later\s+life|legacy|marriage)\b", q_low):
+                has_lifespan_lead = bool(re.search(r"(?:\bborn\b.{0,40}\b1[5-9]\d{2}\b|\b1[5-9]\d{2}\b\s*[–\-]\s*[^)\n]{0,30}\b(?:1[6-9]|20)\d{2}\b)", c_low_nav))
+                if sl.raw_order <= 2 and has_lifespan_lead:
+                    base += 4.50
+                elif re.search(r"\b(?:later\s+life|legacy|death|memorial|bibliography|see\s+also|references)\b", sl.title.lower()) and not has_lifespan_lead:
+                    base -= 3.20
             if wants_table and sl.kind == "table":
                 base += 0.20
                 if "[PDF Table]" in sl.title:
@@ -1323,15 +1364,21 @@ class HybridRanker:
                     base -= 0.60
                 if re.search(r"\b(?:10-k|balance\s+sheet|assets|goodwill|inventories|deferred\s+tax|property,?\s+plant)\b", q_low) and not re.search(r"\d[\d,]*", sl.content.split("\n", 1)[-1]):
                     base -= 0.55
-                # Boost row whose first cell matches exact financial query phrase
+                # Boost row whose first cell matches exact financial query phrase OR full token set (handles word-order flips like "net property, plant and equipment" vs "Property, plant and equipment, net")
                 m_row = re.search(r"Table row:\s*([^(]+)", sl.title)
                 if m_row:
                     r_name = re.sub(r"[^a-z0-9\s]", " ", m_row.group(1).lower()).strip()
                     q_norm = re.sub(r"[^a-z0-9\s]", " ", q_low)
+                    r_toks = [w for w in r_name.split() if len(w) >= 3 and w not in {"the", "and", "for"}]
+                    q_tok_set = set(q_norm.split())
                     if len(r_name) >= 6 and r_name in q_norm:
-                        base += 1.20
+                        base += 2.20
                         if r_name in {"goodwill", "inventories", "deferred taxes", "deferred tax assets", "total assets", "total current assets"}:
                             base += 0.80
+                    elif len(r_toks) >= 2 and all(w in q_tok_set for w in r_toks):
+                        base += 3.20
+                        if any(w in {"equipment", "inventories", "goodwill", "assets", "receivables", "liabilities"} for w in r_toks):
+                            base += 1.20
                 # Demote tables whose headline explicitly cites a LATER census than requested
                 m_qc = re.search(r"\b(20\d{2})\s+(?:canadian|united\s+states|u\.s\.)\s+census\b", q_low)
                 if m_qc and f"{int(m_qc.group(1)) + 5} census" in c_low_s[:140]:

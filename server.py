@@ -399,10 +399,38 @@ async def _build_page_analysis(
         from engine.verify import ClaimVerdict
         verdict = ClaimVerdict(is_claim_check=False)
     if verdict.is_claim_check and verdict.deciding_sentence:
-        banner = verdict.format_banner()
-        if analysis.doc_date:
-            banner += f"\nDate: {analysis.doc_date}"
-        claim_sid = _make_slice_id(analysis.final_url, "section", "claim-decision", verdict.deciding_sentence, 0)
+        dec_txt = verdict.deciding_sentence.strip()
+        # Attach 1 adjacent holding sentence from the same passage when the deciding sentence is concise (<24 words)
+        # so multi-sentence holdings ("separate but equal has no place. Separate educational facilities are inherently unequal.") stay intact!
+        if len(dec_txt.split()) < 24 and passages:
+            dec_low = dec_txt.lower()
+            for _, p_txt in passages:
+                idx_p = p_txt.lower().find(dec_low[:40])
+                if idx_p < 0:
+                    continue
+                sents_p = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z\"“])", " ".join(p_txt.split())) if len(s.strip()) >= 18]
+                hit_i = next((si for si, s in enumerate(sents_p) if dec_low[:35] in s.lower()), None)
+                if hit_i is not None:
+                    parts_h = [sents_p[hit_i]]
+                    if hit_i > 0 and re.search(r"\b(?:we\s+(?:conclude|hold|find)|has\s+no\s+place|therefore)\b", sents_p[hit_i - 1], re.I):
+                        parts_h.insert(0, sents_p[hit_i - 1])
+                    if hit_i + 1 < len(sents_p) and re.search(r"\b(?:therefore,?\s+we\s+hold|inherently\s+unequal|deprived\s+of|equal\s+protection|we\s+hold)\b", sents_p[hit_i + 1], re.I):
+                        parts_h.append(sents_p[hit_i + 1])
+                    cand_h = " ".join(parts_h)
+                    if len(cand_h) > len(dec_txt) and estimate_tokens(cand_h) <= 140:
+                        dec_txt = cand_h
+                    break
+        if verdict.stance == "unclear" and verdict.confidence < 0.40:
+            banner = dec_txt
+        else:
+            banner = f"[Claim check: {verdict.stance.upper()} | {verdict.deciding_role.capitalize()}] {dec_txt}"
+        eff_claim_date = analysis.doc_date
+        m_q_yr_c = re.search(r"\((\d{4})\)", query or "")
+        if eff_claim_date and m_q_yr_c and abs(int(eff_claim_date[:4]) - int(m_q_yr_c.group(1))) >= 2:
+            eff_claim_date = None
+        if eff_claim_date:
+            banner += f"\nDate: {eff_claim_date}"
+        claim_sid = _make_slice_id(analysis.final_url, "section", "claim-decision", dec_txt, 0)
         # Ensure we don't duplicate an identical synthetic slice
         if not any(s.slice_id == claim_sid for s in analysis.slices):
             analysis.slices.insert(
@@ -415,7 +443,7 @@ async def _build_page_analysis(
                     tokens=estimate_tokens(banner),
                     heading="Claim verification",
                     provenance="official-opinion" if "opinion" in analysis.title.lower() else "official",
-                    date=analysis.doc_date,
+                    date=eff_claim_date,
                     raw_order=-1,
                 ),
             )
@@ -655,7 +683,7 @@ async def _run_find_pipeline(
             elif re.search(r"\b\d+\s+U\.S\.\s+\d+\b", req.query, re.I):
                 m_us = re.search(r"^(.*?\b\d+\s+U\.S\.\s+\d+)", req.query, re.I)
                 if m_us:
-                    companion_q = f"{m_us.group(1).strip()} site:law.cornell.edu"
+                    companion_q = f"{m_us.group(1).strip()} site:law.cornell.edu OR site:tile.loc.gov"
             elif re.search(r"\bv\.\s+[A-Z]", req.query) and re.search(r"\bf\.(?:2d|3d|4th)\b", req.query, re.I):
                 m_cs = re.search(r"^([A-Za-z][A-Za-z0-9.\s&'\-]{3,45}?\s+v\.\s+[A-Za-z0-9.\s&'\-]{2,35})", req.query)
                 m_p1 = re.search(r"^([A-Za-z]{4,})\s+v\.", req.query)
@@ -665,7 +693,7 @@ async def _run_find_pipeline(
                     if re.search(r"fed\.\s*cir\.", req.query, re.I):
                         companion_q = f'"{m_cs.group(1).strip()}"{op_y_s} site:cafc.uscourts.gov'
                     elif m_p1:
-                        companion_q = f'"{m_cs.group(1).strip()}"{op_y_s} site:govinfo.gov'
+                        companion_q = f'"{m_cs.group(1).strip()}"{op_y_s} site:uscourts.gov OR site:govinfo.gov'
                     else:
                         companion_q = f'"{m_cs.group(1).strip()}" opinion'
             if companion_q and time.monotonic() < deadline_at - 5.0:
@@ -1340,6 +1368,8 @@ async def _run_find_pipeline(
                                 if f"/{yr_pk}/" in u_tag and slug_match and f"/{slug_match}/" in u_tag:
                                     if matched_any_city and not wants_later_prize:
                                         d_tag["nobel_api_match"] = True if is_match else False
+                                    if name_l and name_l.lower() not in str(d_tag.get("title", "")).lower():
+                                        d_tag["title"] = f"{name_l} — Nobel Prize in {cat_full.replace('-', ' ').title()} {yr_pk}"
                                     if b_date:
                                         d_tag["text"] = f"{d_tag.get('text', '')} Born: {b_date}, {b_loc} ({gen_l})".strip()
                             if is_match and not wants_later_prize and slug_match and not any(f"/{yr_pk}/{slug_match}/facts" in str(d_e.get("url", "")).lower() for d_e in docs):
@@ -1354,9 +1384,17 @@ async def _run_find_pipeline(
                                     cu_i = canonicalize_url(facts_u)
                                     if cu_i not in seen_urls:
                                         seen_urls.add(cu_i)
-                                        d_inj = _hit_to_doc(SearchHit(url=facts_u, title=f"{name_l} — Facts", snippet=f"{name_l} Nobel Prize {yr_pk} Born: {b_date}, {b_loc} ({gen_l})", date=b_date if re.match(r"^\d{4}-\d{2}-\d{2}$", b_date) else None, source="nobel_api"))
+                                        d_inj = _hit_to_doc(SearchHit(url=facts_u, title=f"{name_l} — Nobel Prize in {cat_full.replace('-', ' ').title()} {yr_pk}", snippet=f"{name_l} Nobel Prize {yr_pk} Born: {b_date}, {b_loc} ({gen_l})", date=b_date if re.match(r"^\d{4}-\d{2}-\d{2}$", b_date) else None, source="nobel_api"))
                                         d_inj["nobel_api_match"] = True
                                         docs.insert(0, d_inj)
+                        # On co-laureate queries, ensure official award summary page exists as companion context
+                        if re.search(r"\b(?:co-laureate|co-award|shared|joint)\b", q_low_nb) and not any(f"/{yr_pk}/summary" in str(d_s.get("url", "")).lower() for d_s in docs):
+                            sum_u = f"https://www.nobelprize.org/prizes/{cat_full}/{yr_pk}/summary/"
+                            cu_sum = canonicalize_url(sum_u)
+                            if cu_sum not in seen_urls:
+                                seen_urls.add(cu_sum)
+                                all_names = ", ".join(n for n, *_ in parsed_laurs if n)
+                                docs.append(_hit_to_doc(SearchHit(url=sum_u, title=f"Nobel Prize in {cat_full.replace('-', ' ').title()} {yr_pk} — Summary", snippet=f"Shared prize summary: {all_names}", date=f"{yr_pk}-12-10", source="nobel_api_summary")))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1540,7 +1578,9 @@ async def _run_find_pipeline(
             if re.search(r"en\.wikipedia\.org/wiki/\d{4}_(?:.*medal_table|[a-z]+_census)", top_u):
                 limit = 1
             elif docs[ranked[0].index].get("nobel_api_match") is True and exact_nobel_n >= 1 and "/facts/" in top_u:
-                limit = 1
+                limit = 2 if re.search(r"\b(?:co-laureate|co-award|shared|joint)\b", req.query, re.I) else 1
+            elif is_claim_check_query(req.query):
+                limit = min(2, len(ranked))
             elif len(ranked) >= 3:
                 limit = 3
             else:
@@ -1795,6 +1835,7 @@ async def inspect_endpoint(req: InspectRequest):
         _generic_row_stop = frozenset({
             "total", "assets", "balance", "table", "year", "date", "name", "item", "million", "thousand",
             "other", "notes", "value", "summary", "group", "type", "code", "count",
+            "net", "basic", "diluted", "cash", "equity", "page", "deferred", "current", "property", "plant", "equipment",
             "olympics", "summer", "winter", "medals", "medal", "standings", "games", "world", "cup",
             "country", "overall", "final", "province", "territory", "state", "release", "series", "tally",
             "http", "https", "url", "uri", "get", "post", "put", "head", "delete", "patch",
@@ -1839,10 +1880,12 @@ async def inspect_endpoint(req: InspectRequest):
             if not ent:
                 continue
             ent_l = ent.lower()
-            # Never pair bare 4-digit years (e.g. "| 2018 |") or cash-flow/header-stub rows on balance-sheet lookups!
-            if re.fullmatch(r"\d{4}", ent_l):
+            # Never pair bare 4-digit years, MM/DD/YYYY date ranges, or cash-flow/header-stub rows on balance-sheet lookups!
+            if re.fullmatch(r"\d{4}", ent_l) or re.search(r"\d{1,2}/\d{1,2}/\d{4}", ent_l):
                 continue
-            if re.search(r"\b(?:balance\s+sheet|statements?\s+of\s+financial\s+position)\b", q_low_m) and re.search(r"\b(?:years?\s+ended|cash\s*&\s*cash|cash\s+flows?|additions|reductions)\b", sr.content.lower()):
+            if re.search(r"\b(?:balance\s+sheet|statements?\s+of\s+financial\s+position)\b", q_low_m) and re.search(r"\b(?:years?\s+ended|cash\s*&\s*cash|cash\s+flows?|additions|reductions|repurchase|thru\s+\d{1,2}/)\b", sr.content.lower()):
+                continue
+            if matched_rows and matched_rows[0][1].heading and sr.heading and sr.heading != matched_rows[0][1].heading:
                 continue
             if ent_l in seen_ents or ent_l in _generic_row_stop or (re.fullmatch(r"\d{1,4}", ent_l) and not re.search(rf"\b{re.escape(ent_l)}\b", q_low_m)):
                 continue
