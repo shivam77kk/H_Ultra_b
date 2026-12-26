@@ -48,7 +48,7 @@ class Settings:
     inspect_byte_cap: int = 65_536
     open_byte_cap: int = 262_144
     max_find_results: int = 10
-    default_find_results: int = field(default_factory=lambda: min(10, max(1, _env_int("DEFAULT_FIND_RESULTS", 5))))
+    default_find_results: int = field(default_factory=lambda: min(10, max(1, _env_int("DEFAULT_FIND_RESULTS", 4))))
     max_outline_slices: int = field(default_factory=lambda: min(200, max(1, _env_int("MAX_OUTLINE_SLICES", 8))))
     max_why_chars: int = field(default_factory=lambda: min(300, max(20, _env_int("MAX_WHY_CHARS", 99))))
     max_warning_detail_chars: int = 300
@@ -57,7 +57,7 @@ class Settings:
     # Time and network budgets
     call_deadline_s: float = field(default_factory=lambda: _env_float("CALL_DEADLINE_S", 17.5))
     fetch_timeout_s: float = field(default_factory=lambda: _env_float("FETCH_TIMEOUT_S", 12.0))
-    max_fetch_bytes: int = field(default_factory=lambda: _env_int("MAX_FETCH_BYTES", 16_000_000))
+    max_fetch_bytes: int = field(default_factory=lambda: _env_int("MAX_FETCH_BYTES", 25_000_000))
     max_redirects: int = 5
     max_pagination_pages: int = field(default_factory=lambda: _env_int("MAX_PAGINATION_PAGES", 5))
     max_hops: int = field(default_factory=lambda: _env_int("MAX_HOPS", 2))
@@ -76,6 +76,7 @@ class Settings:
     tavily_api_key: str = field(default_factory=lambda: os.getenv("TAVILY_API_KEY", "").strip())
     serper_api_key: str = field(default_factory=lambda: os.getenv("SERPER_API_KEY", "").strip())
     exa_api_key: str = field(default_factory=lambda: os.getenv("EXA_API_KEY", "").strip())
+    searxng_url: str = field(default_factory=lambda: os.getenv("SEARXNG_URL", "").strip())
     local_corpus_dir: str = field(default_factory=lambda: os.getenv("LOCAL_CORPUS_DIR", "").strip())
 
     # Local ML ranking models
@@ -106,6 +107,9 @@ class Settings:
     )
     cache_ttl_s: float = field(default_factory=lambda: _env_float("CACHE_TTL_S", 300.0))
     cache_max_entries: int = field(default_factory=lambda: max(32, _env_int("CACHE_MAX_ENTRIES", 512)))
+    watch_state_path: Path = field(
+        default_factory=lambda: Path(os.getenv("WATCH_STATE_PATH", str(PROJECT_ROOT / "data" / "watch_state.json")))
+    )
     replay_dir: str = field(default_factory=lambda: os.getenv("REPLAY_DIR", "").strip())
 
     # Target standalone slice token budget

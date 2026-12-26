@@ -463,6 +463,279 @@ def _slice_structured_json(payload: Any, url: str, doc_date: Optional[str], base
     return slices, order
 
 
+def analyze_pdf(
+    raw_bytes: bytes,
+    url: str,
+    *,
+    final_url: str = "",
+    extra_warnings: Optional[list[WarningItem]] = None,
+    query_as_of: Optional[str] = None,
+    max_pages: int = 40,
+) -> PageAnalysis:
+    """Extract multi-column text and structured tables from PDF bytes using PyMuPDF."""
+    import pymupdf
+
+    eff_url = final_url or url
+    warnings: list[WarningItem] = list(extra_warnings or [])
+    slices: list[PageSlice] = []
+    order = 0
+    full_text_parts: list[str] = []
+    doc_title = url.rsplit("/", 1)[-1] or "PDF document"
+    doc_date: Optional[str] = None
+
+    try:
+        doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+    except Exception as exc:  # noqa: BLE001
+        from engine.models import make_warning
+
+        warnings.append(make_warning("partial", f"Failed to parse PDF: {type(exc).__name__}"))
+        return PageAnalysis(
+            url=url, final_url=eff_url, title=doc_title, doc_date=None, full_text_tokens=0,
+            slices=[], warnings=warnings, safety=SafetyReport(cleaned_html=""), charts=[],
+            rule_events=[], plain_text="",
+        )
+
+    try:
+        meta = doc.metadata or {}
+        if meta.get("title"):
+            doc_title = clip_chars(str(meta["title"]), 140)
+        for dk in ("modDate", "creationDate"):
+            dv = str(meta.get(dk) or "")
+            m_d = re.search(r"D:(\d{4})(\d{2})(\d{2})", dv)
+            if m_d:
+                doc_date = f"{m_d.group(1)}-{m_d.group(2)}-{m_d.group(3)}"
+                break
+
+        pages_to_read = min(len(doc), max_pages)
+        if len(doc) > max_pages:
+            from engine.models import make_warning
+
+            warnings.append(make_warning("partial", f"PDF has {len(doc)} pages; indexed first {max_pages}."))
+
+        for p_idx in range(pages_to_read):
+            page = doc[p_idx]
+            # 1. Extract structured tables on page first
+            try:
+                tf = page.find_tables()
+                for t_idx, tbl in enumerate(tf.tables[:8]):
+                    rows = tbl.extract() or []
+                    rows = [[_clean_cell_text(str(c or "")) for c in r] for r in rows if any(c for c in r)]
+                    if len(rows) < 2:
+                        continue
+                    headers = [c or f"Col {i+1}" for i, c in enumerate(rows[0])]
+                    md_lines = [
+                        f"Table (PDF p.{p_idx+1}) | " + (f"Date: {doc_date}" if doc_date else ""),
+                        "| " + " | ".join(headers) + " |",
+                        "| " + " | ".join("---" for _ in headers) + " |",
+                    ]
+                    for r in rows[1:61]:
+                        padded = r[: len(headers)] + [""] * max(0, len(headers) - len(r))
+                        md_lines.append("| " + " | ".join(padded) + " |")
+                    t_content = truncate_to_tokens("\n".join(md_lines), 320)
+                    t_title = clip_chars(f"[PDF Table] p.{p_idx+1} #{t_idx+1}: {' / '.join(headers[:3])}", 110)
+                    slices.append(
+                        PageSlice(
+                            slice_id=_make_slice_id(eff_url, "table", f"pdf-p{p_idx+1}-t{t_idx+1}", t_content, order),
+                            kind="table",
+                            title=t_title,
+                            content=t_content,
+                            tokens=estimate_tokens(t_content),
+                            heading=f"PDF Page {p_idx+1}",
+                            provenance="official",
+                            date=doc_date,
+                            raw_order=order,
+                        )
+                    )
+                    order += 1
+            except Exception:  # noqa: BLE001
+                pass
+
+            # 2. Extract reading-order multi-column blocks (PyMuPDF "blocks" preserves column reading flow)
+            txt = page.get_text("text", sort=True) or ""
+            txt = _clean_cell_text(txt)
+            if not txt:
+                continue
+            full_text_parts.append(txt)
+            # Chunk page text into ~240-token slices
+            words = txt.split()
+            w_buf: list[str] = []
+            w_tok = 0
+            chunk_idx = 0
+            for w in words:
+                wt = max(1, estimate_tokens(w))
+                if w_buf and w_tok + wt > 240:
+                    body = " ".join(w_buf)
+                    title_s = clip_chars(f"[PDF] {doc_title} (p.{p_idx+1}.{chunk_idx+1})", 110)
+                    slices.append(
+                        PageSlice(
+                            slice_id=_make_slice_id(eff_url, "section", f"pdf-p{p_idx+1}-{chunk_idx}", body, order),
+                            kind="section",
+                            title=title_s,
+                            content=body,
+                            tokens=estimate_tokens(body),
+                            heading=f"PDF Page {p_idx+1}",
+                            provenance="official",
+                            date=doc_date,
+                            raw_order=order,
+                        )
+                    )
+                    order += 1
+                    chunk_idx += 1
+                    w_buf = [w]
+                    w_tok = wt
+                else:
+                    w_buf.append(w)
+                    w_tok += wt
+            if w_buf:
+                body = " ".join(w_buf)
+                title_s = clip_chars(f"[PDF] {doc_title} (p.{p_idx+1}" + (f".{chunk_idx+1}" if chunk_idx else "") + ")", 110)
+                slices.append(
+                    PageSlice(
+                        slice_id=_make_slice_id(eff_url, "section", f"pdf-p{p_idx+1}-{chunk_idx}", body, order),
+                        kind="section",
+                        title=title_s,
+                        content=body,
+                        tokens=estimate_tokens(body),
+                        heading=f"PDF Page {p_idx+1}",
+                        provenance="official",
+                        date=doc_date,
+                        raw_order=order,
+                    )
+                )
+                order += 1
+    finally:
+        doc.close()
+
+    plain = "\n\n".join(full_text_parts)
+    rule_events = extract_rule_events(plain, source_url=eff_url)
+    if rule_events:
+        resolve_timeline(rule_events, query_as_of)
+    return PageAnalysis(
+        url=url,
+        final_url=eff_url,
+        title=doc_title,
+        doc_date=doc_date,
+        full_text_tokens=estimate_tokens(plain),
+        slices=slices,
+        warnings=warnings,
+        safety=SafetyReport(cleaned_html=""),
+        charts=[],
+        rule_events=rule_events,
+        plain_text=plain,
+    )
+
+
+def _strip_ixbrl_bloat(raw_html: str) -> tuple[str, str]:
+    """Strip hidden Inline XBRL headers/tags and return (cleaned_html, detected_scale_hint)."""
+    if "ix:" not in raw_html[:500_000].lower():
+        return raw_html, ""
+    scale_hint = ""
+    scales = re.findall(r'<ix:nonfraction[^>]*\bscale=["\'](\d+)["\']', raw_html[:2_000_000], re.I)
+    if scales:
+        # Most common non-zero scale on financial filings (6 = millions, 3 = thousands)
+        counts: dict[str, int] = {}
+        for s in scales:
+            if s in {"3", "6", "9"}:
+                counts[s] = counts.get(s, 0) + 1
+        if counts:
+            top_s = max(counts, key=lambda k: counts[k])
+            scale_map = {"3": "(in thousands)", "6": "(in millions)", "9": "(in billions)"}
+            scale_hint = scale_map.get(top_s, "")
+    cleaned = re.sub(r"<ix:(?:header|hidden|resources)\b[^>]*>.*?</ix:(?:header|hidden|resources)>", " ", raw_html, flags=re.S | re.I)
+    return cleaned, scale_hint
+
+
+def _fast_large_html_slices(raw_html: str, url: str, doc_date: Optional[str], ixbrl_scale: str) -> list[PageSlice]:
+    """C-speed Lexbor table + key-heading extractor for huge (>1.2 MB) HTML filings."""
+    from selectolax.lexbor import LexborHTMLParser
+
+    tree = LexborHTMLParser(raw_html)
+    slices: list[PageSlice] = []
+    order = 0
+
+    for tbl in tree.css("table"):
+        # Skip outer layout wrapper tables containing nested tables (note: Lexbor css_first("table") matches self!)
+        if (tbl.html or "").lower().count("<table") > 1:
+            continue
+        rows_raw: list[list[str]] = []
+        for tr in tbl.css("tr"):
+            cells = tr.css("th, td")
+            if not cells:
+                continue
+            vals: list[str] = []
+            for c in cells:
+                txt = _clean_cell_text(c.text(separator=" ", strip=True))
+                try:
+                    cs = max(1, min(20, int(c.attributes.get("colspan") or 1)))
+                except ValueError:
+                    cs = 1
+                vals.extend([txt] * cs)
+            # Merge standalone currency symbol cells
+            merged: list[str] = []
+            i = 0
+            while i < len(vals):
+                cur = vals[i]
+                if _CURRENCY_SYM_RE.match(cur) and i + 1 < len(vals) and _NUM_CELL_RE.match(vals[i + 1]):
+                    merged.append(f"{cur}{vals[i + 1]}")
+                    i += 2
+                else:
+                    merged.append(cur)
+                    i += 1
+            if any(merged):
+                rows_raw.append(merged)
+        if len(rows_raw) < 2:
+            continue
+        max_c = max(len(r) for r in rows_raw)
+        for r in rows_raw:
+            r.extend([""] * (max_c - len(r)))
+        keep_c = [c for c in range(max_c) if any(r[c] for r in rows_raw)]
+        grid = [[r[c] for c in keep_c] for r in rows_raw]
+        if not grid or sum(len(c) for r in grid for c in r) < 20:
+            continue
+        # Find nearest preceding heading/unit hint
+        heading = ""
+        units = ixbrl_scale
+        prev = tbl.prev
+        steps = 0
+        while prev is not None and steps < 6:
+            pt = _clean_cell_text(prev.text(separator=" ", strip=True)) if hasattr(prev, "text") else ""
+            if pt:
+                steps += 1
+                um = _UNIT_BANNER_RE.search(pt)
+                if um:
+                    units = um.group(0)
+                if not heading and len(pt) <= 120 and prev.tag in {"h1", "h2", "h3", "h4", "p", "div"}:
+                    if not (pt.startswith("(") and pt.endswith(")")):
+                        heading = pt
+            prev = prev.prev
+        headers = [h or f"Col {i+1}" for i, h in enumerate(grid[0])]
+        meta = f"Table: {heading or 'Filing table'}" + (f" | Units: {units}" if units else "") + (f" | Date: {doc_date}" if doc_date else "")
+        body_rows = grid[1:]
+        for r in body_rows[:90]:
+            if not any(c.strip() for c in r):
+                continue
+            r_lbl = r[0] or "row"
+            pairs = [f"{headers[i]}: {r[i]}" for i in range(len(headers)) if i < len(r) and r[i].strip()]
+            content = f"{meta}\n" + " | ".join(pairs)
+            slices.append(
+                PageSlice(
+                    slice_id=_make_slice_id(url, "table", f"{heading}-{r_lbl}", content, order),
+                    kind="table",
+                    title=clip_chars(f"[Official] Table row: {r_lbl} ({heading or 'Table'})", 110),
+                    content=content,
+                    tokens=estimate_tokens(content),
+                    heading=heading,
+                    provenance="official",
+                    date=doc_date,
+                    raw_order=order,
+                )
+            )
+            order += 1
+        if len(slices) >= 600:
+            break
+    return slices
+
+
 def analyze_page(
     raw_html: str,
     url: str,
@@ -473,10 +746,39 @@ def analyze_page(
     extra_charts: Optional[list[ExtractedChart]] = None,
     extra_warnings: Optional[list[WarningItem]] = None,
     query_as_of: Optional[str] = None,
+    raw_bytes: bytes = b"",
 ) -> PageAnalysis:
-    """Run full safety -> clean -> chart -> table -> section -> temporal analysis pipeline."""
+    """Run full safety -> clean -> chart -> table -> section -> temporal analysis pipeline (HTML, JSON, PDF)."""
     eff_url = final_url or url
     warnings: list[WarningItem] = list(extra_warnings or [])
+
+    # Handle binary PDF documents natively via PyMuPDF (multi-column + tables!)
+    if raw_bytes and ("pdf" in content_type.lower() or raw_bytes[:5] == b"%PDF-"):
+        return analyze_pdf(raw_bytes, url, final_url=eff_url, extra_warnings=warnings, query_as_of=query_as_of)
+
+    # Strip Inline XBRL hidden headers/metadata and capture scale hint (millions/thousands)
+    raw_html, ixbrl_scale = _strip_ixbrl_bloat(raw_html)
+
+    # Fast C-speed Lexbor path for giant HTML filings (> 1.2 MB) so 6–12 MB 10-Ks stay under ~2 s!
+    if len(raw_html) > 1_200_000 and "<table" in raw_html.lower():
+        doc_date = extract_document_date(raw_html, url=eff_url)
+        title = extract_title(raw_html, url=eff_url)
+        fast_slices = _fast_large_html_slices(raw_html, eff_url, doc_date, ixbrl_scale)
+        if fast_slices:
+            plain_t = "\n\n".join(s.content for s in fast_slices[:200])
+            return PageAnalysis(
+                url=url,
+                final_url=eff_url,
+                title=title,
+                doc_date=doc_date,
+                full_text_tokens=estimate_tokens(re.sub(r"<[^>]+>", " ", raw_html[:2_000_000])) * max(1, len(raw_html) // 2_000_000),
+                slices=fast_slices,
+                warnings=warnings,
+                safety=SafetyReport(cleaned_html=""),
+                charts=[],
+                rule_events=extract_rule_events(plain_t, eff_url),
+                plain_text=plain_t,
+            )
 
     # Handle pure JSON API documents cleanly
     if "application/json" in content_type.lower() or (raw_html.lstrip().startswith(("{", "[")) and "<html" not in raw_html[:500].lower()):

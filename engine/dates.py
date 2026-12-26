@@ -385,8 +385,11 @@ def temporal_score_adjustment(
             if doc_date <= qt.as_of:
                 delta += 0.08
             else:
-                delta -= 0.15
+                delta -= 0.35
                 note = f"dated after {qt.as_of}"
+        # Also catch inline dates strictly after as_of inside version/release entries
+        if qt.wants_latest and doc_date and doc_date > qt.as_of:
+            delta -= 0.30
     elif qt.wants_latest or qt.wants_prior_edition:
         years = [int(y) for y in _YEAR_RE.findall(text[:800])]
         if doc_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", doc_date):
@@ -397,6 +400,41 @@ def temporal_score_adjustment(
                 delta += (max_y - 2015) * 0.025
                 note = f"edition {max_y}"
     return delta, note
+
+
+_VERSION_TOKEN_RE = re.compile(r"\bv?(\d+)\.(\d+)(?:\.(\d+))?(?:[-.]?(a|b|rc|alpha|beta|pre|dev)\d*)?\b", re.I)
+
+
+def extract_version_info(text: str) -> Optional[tuple[int, int, int, bool]]:
+    """Return (major, minor, patch, is_prerelease) for first semantic version mention."""
+    m = _VERSION_TOKEN_RE.search(text)
+    if not m:
+        return None
+    maj, mn = int(m.group(1)), int(m.group(2))
+    if maj > 99 or mn > 999:
+        return None
+    pat = int(m.group(3)) if m.group(3) is not None else 0
+    is_pre = bool(m.group(4)) or bool(re.search(r"\b(?:release\s+candidate|prerelease|pre-release|preview)\b", text[:160], re.I))
+    return maj, mn, pat, is_pre
+
+
+def filter_release_timeline(events: list[RuleEvent], as_of: Optional[str], *, exclude_prerelease: bool = True, exclude_patch: bool = True) -> list[RuleEvent]:
+    """Filter release/announcement events strictly <= as_of, dropping prereleases & maintenance patches when requested."""
+    out: list[RuleEvent] = []
+    for ev in events:
+        dt = ev.start_date or ev.end_date
+        if as_of and dt and dt > as_of:
+            continue
+        vi = extract_version_info(ev.text)
+        if vi is not None:
+            _, _, patch, is_pre = vi
+            if exclude_prerelease and is_pre:
+                continue
+            if exclude_patch and patch > 0:
+                continue
+        out.append(ev)
+    out.sort(key=lambda e: e.start_date or e.end_date or "", reverse=True)
+    return out
 
 
 def discover_temporal_links(html: str, base_url: str, max_links: int = 6) -> list[str]:

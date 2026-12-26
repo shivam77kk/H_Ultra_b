@@ -33,12 +33,12 @@ All keys are read from environment or `.env` by `engine/config.py`. Never commit
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `8787` | Listening port on `127.0.0.1` (`--port` CLI flag overrides). |
-| `DEFAULT_FIND_RESULTS` | `5` | Target `/find` result count (`1..10`; multi-hop may expand up to `10`). |
+| `DEFAULT_FIND_RESULTS` | `4` | Target `/find` result count (`1..10`; multi-hop may expand up to `10`). |
 | `MAX_OUTLINE_SLICES` | `8` | Maximum `/inspect` outline items (`1..200`). |
 | `MAX_WHY_CHARS` | `99` | Engine cap on `why` (`20..300`). |
 | `CALL_DEADLINE_S` | `17.5` | Soft per-call deadline inside the `20 s` contract timeout. |
 | `FETCH_TIMEOUT_S` | `12.0` | Per-request `httpx` timeout. |
-| `MAX_FETCH_BYTES` | `16000000` | Streaming download cap per fetched page (`16 MB`). |
+| `MAX_FETCH_BYTES` | `25000000` | Streaming download cap per fetched page/PDF (`25 MB`). |
 | `MAX_PAGINATION_PAGES` | `5` | Max linked API / pagination pages followed during locked-page recovery. |
 | `MAX_HOPS` | `2` | Max contextual out-link hops during multi-hop `/find`. |
 | `ALLOW_LOOPBACK_FETCH` | `1` | Allows `127.0.0.1`/`localhost` fetches (needed for pytest servers and `LOCAL_CORPUS_DIR`). Metadata IPs are always blocked. |
@@ -49,6 +49,7 @@ All keys are read from environment or `.env` by `engine/config.py`. Never commit
 | `TAVILY_API_KEY` | `""` | Tavily Search API key. |
 | `SERPER_API_KEY` | `""` | Serper Search API key. |
 | `EXA_API_KEY` | `""` | Exa Search API key. |
+| `SEARXNG_URL` | `""` | Optional self-hosted SearXNG JSON search base URL. |
 | `LOCAL_CORPUS_DIR` | `""` | Folder of real local `.html`/`.htm`/`.md`/`.txt` files served via `/_corpus/` for offline `MODE=check`. |
 | `ENABLE_ML` | `1` | Enable local embedding + cross-encoder reranker (`0` = BM25 fallback). |
 | `ML_DEVICE` | `cpu` | `cpu`, `mps`, or `auto`. `cpu` is 35× faster than `mps` on Apple M5 for these tiny models. |
@@ -67,6 +68,7 @@ All keys are read from environment or `.env` by `engine/config.py`. Never commit
 | `RECORD_DIR` | `data/recordings` | Recorder directory (git-ignored). |
 | `CACHE_TTL_S` | `300.0` | In-memory cache TTL in seconds. |
 | `CACHE_MAX_ENTRIES` | `512` | LRU max entries per cache table. |
+| `WATCH_STATE_PATH` | `data/watch_state.json` | Blocker #8 watched-page state (`ETag`, `Last-Modified`, SHA-256, line diff; git-ignored). |
 | `REPLAY_DIR` | `""` | Enables strictly offline replay against a recorded session directory. |
 
 > **Open-web search fallback note:** Public DuckDuckGo HTML returns an anti-bot challenge (`blocked: True`) in this environment and is not bypassed. Configure a search API key in `.env` for open-web tasks that omit `source.search_url`.

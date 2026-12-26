@@ -80,7 +80,7 @@ bash run-benchmark.sh
 | Cold `server.py` TCP listen ready | `3.69s`–`4.33s` (ML loaded + warmed) | `30.0s` |
 | Synthetic 158 KiB / 40-table HTML parse | `381ms` | `< 20s` call budget |
 | Real `hack.produck.dev/flame/benchmark` slice reduction | `30,617` → `938` tokens (**96.9% saved**, max slice `266` tok) | Minimal tokens |
-| Unit & integration tests (`pytest`) | `25 passed` (covers contract + classes 1–7, 9, 10 + replay) | All passing |
+| Unit & integration tests (`pytest`) | `32 passed` (contract, classes 1–10 incl. #8 watch-diff, PDF tables, iXBRL 1.2 MB+, constraints, replay) | All passing |
 
 ## Spec Reconciliations & Known Limits
 

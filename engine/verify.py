@@ -21,6 +21,8 @@ _HOLDING_RE = re.compile(
     r"must\s+be\s+read\s+in\s+light\s+of|does\s+not\s+(?:give|create|confer|provide|guarantee|establish)|"
     r"there\s+is\s+no\s+(?:constitutional|statutory|such|general)\s+right|"
     r"have\s+repeatedly\s+held|has\s+no\s+constitutional\s+right|"
+    r"inherently\s+unequal|no\s+official\b.{0,40}\bcan\s+prescribe|"
+    r"must\s+be\s+accompanied\s+by\s+(?:the\s+|a\s+)?warning|cannot\s+be\s+assured|"
     r"we\s+find\s+that|our\s+(?:measurements?|results?)\s+show|in\s+conclusion)\b",
     re.I,
 )
@@ -52,6 +54,23 @@ _NEGATION_RE = re.compile(
     re.I,
 )
 _CONTRAST_NOT_JUST_RE = re.compile(r"\bnot\s+(?:just|merely|only|solely)\b", re.I)
+_STRONG_CONTRADICT_RE = re.compile(
+    r"\b(?:there\s+is\s+no\s+constitutional\s+right|"
+    r"does\s+not\s+(?:give|confer|create|guarantee|provide|establish)\b|"
+    r"no\s+constitutional\s+right\s+to|"
+    r"not\s+(?:protected|guaranteed|recognized|required)\s+(?:by|under)\b|"
+    r"we\s+(?:reject|decline\s+to\s+recognize|refuse\s+to)|"
+    r"cannot\s+(?:be\s+construed|establish|support|be\s+assured)|"
+    r"inherently\s+unequal|"
+    r"has\s+no\s+place|"
+    r"no\s+official\b.{0,50}\bcan\s+prescribe|"
+    r"must\s+be\s+accompanied\s+by\s+(?:the\s+|a\s+)?warning|"
+    r"inconsistent\s+with)\b",
+    re.I,
+)
+_SYLLABUS_HEADING_RE = re.compile(r"\b(?:syllabus|headnote|summary\s+of\s+argument|appendix|table\s+of\s+contents)\b", re.I)
+_MAJORITY_START_RE = re.compile(r"\b(?:delivered\s+the\s+opinion\s+of\s+the\s+court|per\s+curiam|majority\s+opinion)\b", re.I)
+_SEPARATE_OPINION_RE = re.compile(r"\b(?:concurring|dissenting)\s+(?:opinion|in\s+part|in\s+the\s+judgment)|\b(?:justice|judge)\s+[A-Z][a-z]+,\s*(?:dissenting|concurring)\b", re.I)
 _STOPWORDS = frozenset(
     {
         "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "has", "have",
@@ -136,22 +155,25 @@ def _effective_negation_count(text: str) -> int:
 
 
 def _polarity_relation(claim: str, sentence: str) -> tuple[str, float]:
-    """Compare claim assertion vs deciding sentence polarity."""
+    """Compare claim assertion vs deciding sentence polarity (handles normative landmark holdings)."""
     c_neg = _effective_negation_count(claim)
     s_neg = _effective_negation_count(sentence)
+    c_low = claim.lower()
     s_low = sentence.lower()
+
+    # Cross-modal judicial contradictions (e.g., "need not warn" vs "must be accompanied by warning")
+    if re.search(r"\bneed\s+not\b|\bnot\s+required\b", c_low) and re.search(r"\bmust\b|\bshall\b|\brequired\b|\bessential\b", s_low):
+        return "contradicted", 0.90
+    if re.search(r"\bcan\b.{1,60}\bwithout\b", c_low) and re.search(r"\bcannot\b.{1,60}\bunless\b|\bcannot\b.{1,60}\bwithout\b", s_low):
+        return "contradicted", 0.92
+    if re.search(r"\bcan\s+provide\s+equal\b|\bare\s+equal\b", c_low) and re.search(r"\binherently\s+unequal\b|\bno\s+place\b", s_low):
+        return "contradicted", 0.94
+    if re.search(r"\bcan\s+prescribe\b|\bmay\s+prescribe\b", c_low) and re.search(r"\bno\s+official\b.{0,50}\bcan\s+prescribe|\bcannot\s+prescribe", s_low):
+        return "contradicted", 0.94
 
     # Strong judicial contradiction patterns when claim itself is affirmative
     if c_neg % 2 == 0:
-        if re.search(
-            r"\b(?:there\s+is\s+no\s+constitutional\s+right|"
-            r"does\s+not\s+(?:give|confer|create|guarantee|provide|establish)\b|"
-            r"no\s+constitutional\s+right\s+to|"
-            r"not\s+(?:protected|guaranteed|recognized|required)\s+(?:by|under)\b|"
-            r"we\s+(?:reject|decline\s+to\s+recognize|refuse\s+to)|"
-            r"cannot\s+(?:be\s+construed|establish|support))\b",
-            s_low,
-        ):
+        if _STRONG_CONTRADICT_RE.search(s_low):
             return "contradicted", 0.90
         if s_neg % 2 == 1:
             return "contradicted", 0.72
@@ -184,24 +206,47 @@ def analyze_claim_support(
     if not claim_toks:
         return ClaimVerdict(is_claim_check=True, claim=claim)
 
+    # Track majority opinion boundaries across ordered passages (demote syllabus & separate opinions!)
+    in_majority = False
+    in_separate = False
+    saw_majority_marker = any(_MAJORITY_START_RE.search(t) for _, t in passages)
+
     candidates: list[tuple[float, SentenceRole, float]] = []
     for heading, text in passages:
+        h_low = heading.lower()
+        if _MAJORITY_START_RE.search(text):
+            in_majority = True
+            in_separate = False
+        elif _SEPARATE_OPINION_RE.search(f"{heading} {text[:160]}"):
+            in_separate = True
+        elif any(k in h_low for k in ("analysis", "holding", "decision", "conclusion", "majority", "discussion")) and not any(k in h_low for k in ("dissent", "concurr")):
+            in_separate = False
+        is_syllabus = bool(_SYLLABUS_HEADING_RE.search(heading))
+
         for sent in split_sentences(text):
             if len(sent) > 650:
                 continue
             sr = classify_sentence_role(sent, heading)
+            if in_separate and sr.role not in {"dissent"}:
+                sr = SentenceRole(text=sr.text, role="dissent", priority=0.22)
             stoks = _content_tokens(sent)
             if not stoks:
                 continue
             overlap = len(claim_toks & stoks) / max(1, len(claim_toks))
             if overlap < 0.22:
                 continue
-            # Prefer holdings/decisions heavily over arguments/dissents/background!
+            # Prefer holdings/decisions in majority opinion heavily over syllabus/arguments/dissents!
             base_score = overlap * 0.65 + sr.priority * 0.45
             if sr.role == "holding":
                 base_score += 0.25
             elif sr.role in {"argument", "dissent"}:
-                base_score -= 0.25
+                base_score -= 0.28
+            if is_syllabus:
+                base_score -= 0.30
+            if saw_majority_marker and in_majority and not in_separate:
+                base_score += 0.20
+            if _STRONG_CONTRADICT_RE.search(sent):
+                base_score += 0.14
             candidates.append((base_score, sr, overlap))
 
     if not candidates:
@@ -226,7 +271,7 @@ def analyze_claim_support(
     best_score, best_sr, best_overlap = top[0]
     stance, pol_conf = _polarity_relation(claim, best_sr.text)
     conf = min(0.99, round(pol_conf * (0.55 + 0.45 * min(1.0, best_overlap)), 2))
-    if best_overlap < 0.28:
+    if best_overlap < 0.28 and not _STRONG_CONTRADICT_RE.search(best_sr.text):
         stance = "unclear"
 
     return ClaimVerdict(

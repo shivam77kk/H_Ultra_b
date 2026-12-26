@@ -12,6 +12,7 @@ dependencies = [
     "selectolax>=0.3.21",
     "beautifulsoup4>=4.12",
     "lxml>=5.3",
+    "pymupdf>=1.25",
     "trafilatura>=2.0",
     "htmldate>=1.9",
     "dateparser>=1.2",

@@ -11,6 +11,7 @@ import numpy as np
 from rank_bm25 import BM25Okapi
 
 from engine.config import settings
+from engine.constraints import constraint_score_adjustment, parse_query_constraints
 from engine.dates import QueryTemporal, parse_query_temporal, temporal_score_adjustment
 from engine.tokens import clip_chars
 from engine.trust import assess_evidence, deduplicate_indices
@@ -260,6 +261,7 @@ class HybridRanker:
         temp_notes: list[Optional[str]] = [None] * n
 
         max_fused = max(fused) if max(fused) > 0 else 1.0
+        qc = parse_query_constraints(query)
         for i, d in enumerate(docs):
             ev = assess_evidence(
                 d.get("text", ""),
@@ -272,6 +274,7 @@ class HybridRanker:
             t_delta, t_note = temporal_score_adjustment(
                 d.get("text", ""), d.get("date"), qt, events=d.get("rule_events")
             )
+            c_delta = constraint_score_adjustment(d.get("title", ""), "", d.get("text", ""), qc)
             temp_notes[i] = t_note
 
             base = (fused[i] / max_fused) * 0.55 + ce_norm[i] + role_boosts[i]
@@ -279,7 +282,7 @@ class HybridRanker:
             ev_adj = (ev.quality - 0.45) * 0.65
             # Slight boost for exact title / URL / query-token match
             lock_pen = -0.15 if d.get("locked") else 0.0
-            final_scores[i] = base + ev_adj + t_delta + lock_pen
+            final_scores[i] = base + ev_adj + t_delta + c_delta + lock_pen
 
             # Trust score in 0..1 reflects provenance + evidence + temporal validity + lock honesty
             tr = 0.25 + 0.60 * ev.quality
@@ -382,7 +385,8 @@ class HybridRanker:
         scores = [0.0] * n
 
         q_low = query.lower()
-        wants_table = bool(re.search(r"\b(?:total|assets|inventories|balance|amount|price|cost|million|thousand|table|row|count|papers?|accepted|property|equipment|cash|revenue|income|liabilities|equity|debt|fiscal|period|ended|rate|latency|percent)\b", q_low))
+        qc = parse_query_constraints(query)
+        wants_table = bool(re.search(r"\b(?:total|assets|inventories|balance|amount|price|cost|million|thousand|table|row|count|papers?|accepted|property|equipment|cash|revenue|income|liabilities|equity|debt|fiscal|period|ended|rate|latency|percent|goodwill|deferred|tax|medals?|bronze|silver|gold|goals?|population|standings)\b", q_low))
         wants_chart = bool(re.search(r"\b(?:chart|graph|plot|trend|series|figure|bar|line)\b", q_low))
 
         for i, sl in enumerate(slices):
@@ -398,16 +402,47 @@ class HybridRanker:
                 base += 0.14
             if wants_chart and sl.kind == "chart":
                 base += 0.18
+            # Query constraint & negative-exclusion adjustments (face vs note, overall vs subgroup, initial vs RC/patch)
+            base += constraint_score_adjustment(sl.title, sl.heading, sl.content, qc)
             # Temporal validity boost on slice text
             t_delta, _ = temporal_score_adjustment(sl.content, sl.date, qt)
             base += t_delta
             # Boost holding/deciding sentences when query looks like a claim check
-            if re.search(r"\b(?:we\s+hold|we\s+conclude|there\s+is\s+no\s+constitutional\s+right|does\s+not\s+give|must\s+be\s+read\s+in\s+light\s+of|we\s+reject|decline\s+to)\b", sl.content, re.I):
-                if re.search(r"\b(?:claim|support|contradict|opinion|court|decides?|amendment|brief|filing)\b", q_low):
+            if re.search(r"\b(?:we\s+hold|we\s+conclude|there\s+is\s+no\s+constitutional\s+right|does\s+not\s+give|must\s+be\s+read\s+in\s+light\s+of|we\s+reject|decline\s+to|inherently\s+unequal|cannot\s+be\s+assured|must\s+be\s+accompanied|no\s+official\b.{0,40}\bcan\s+prescribe)\b", sl.content, re.I):
+                if re.search(r"\b(?:claim|support|contradict|opinion|court|decides?|amendment|brief|filing|majority)\b", q_low):
                     base += 0.25
             scores[i] = base
 
         ranked_idx = sorted(range(n), key=lambda i: scores[i], reverse=True)
+
+        # Paired-target row diversification ("give X and Y ..."): ensure top slice for EACH target makes the outline!
+        if len(qc.paired_targets) == 2 and max_items >= 2:
+            chosen: list[int] = []
+            for target_phrase in qc.paired_targets:
+                t_toks = set(tokenize_bm25(target_phrase))
+                if not t_toks:
+                    continue
+                best_t = None
+                best_t_score = -1e9
+                for idx in ranked_idx:
+                    if idx in chosen:
+                        continue
+                    s_toks = set(tokenize_bm25(f"{slices[idx].title} {slices[idx].content}"))
+                    ov = len(t_toks & s_toks) / len(t_toks)
+                    if ov >= 0.5:
+                        val = ov * 1.0 + scores[idx]
+                        if val > best_t_score:
+                            best_t_score = val
+                            best_t = idx
+                if best_t is not None:
+                    chosen.append(best_t)
+            for idx in ranked_idx:
+                if len(chosen) >= max_items:
+                    break
+                if idx not in chosen:
+                    chosen.append(idx)
+            return chosen[:max_items]
+
         return ranked_idx[:max_items]
 
 

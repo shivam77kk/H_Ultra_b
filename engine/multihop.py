@@ -12,10 +12,11 @@ from engine.tokens import clip_chars
 from engine.trust import mmr_diversify
 
 _MULTIHOP_CUE_RE = re.compile(
-    r"(?:\?\s+\S|\band\s+(?:how|what|when|who|where|which)\b|"
+    r"(?:\?\s+\S|\band\s+(?:how|what|when|who|where|which|the\s+year|the\s+difference)\b|"
     r"\bhow\s+old\s+was\s+.+?\s+when\b|"
-    r"\bwhen\s+the\s+(?:person|founder|author|explorer|creator|namesake)\b|"
-    r"\bnamed\s+after\b|\bnamesake\b|\bcompare\b|\bboth\b|\bminus\b|\bdifference\s+between\b|"
+    r"\bwhen\s+the\s+(?:person|founder|author|explorer|creator|namesake|architect|designer)\b|"
+    r"\bnamed\s+(?:after|for)\b|\bnamesake\b|\bdesigned\s+(?:the|by)\b|\barchitect\b|"
+    r"\bcompare\b|\bboth\b|\bminus\b|\bdifference\s+between\b|\bseparate\b.*\byear|"
     r"\bedition\s+before\b)",
     re.I,
 )
@@ -95,6 +96,32 @@ async def decompose_query(query: str) -> list[SubQuestion]:
         else:
             subs.append(SubQuestion(label=clip_chars(clause, 22), query=f"{clause} {ev} year", key_terms=_key_terms(f"{clause} {ev}")))
         return subs
+
+    # Pattern A2: "Who was X named for/after ... <second entity> dedication/launch/opening year"
+    m_rel = re.search(
+        r"^(?:who\s+was|which\s+[^?]+?\s+is|who\s+designed)\s+(?P<subj>[^?,]+?)"
+        r"(?:\s+named\s+(?:for|after)|,\s+as\s+distinct\s+from|\?)",
+        query,
+        re.I,
+    )
+    if m_rel:
+        subj = m_rel.group("subj").strip()
+        subs.append(SubQuestion(label=clip_chars(subj, 22), query=subj, key_terms=_key_terms(subj)))
+        # Capture any secondary landmark/entity event mentioned in a later clause/sentence
+        m_ev2 = re.search(
+            r"(?:separate\s+that\s+birth\s+year\s+from\s+(?:the\s+)?|give\s+[^?.]+?,\s+(?:the\s+)?(?:year\s+(?:the\s+)?)?)"
+            r"([A-Z][^?.]+?(?:launch|opening|opened|dedication|founded|built|completed|year))",
+            query,
+        )
+        if m_ev2:
+            ev2 = m_ev2.group(1).strip(" ,.")
+            subs.append(SubQuestion(label=clip_chars(ev2, 22), query=ev2, key_terms=_key_terms(ev2)))
+        # Also pull explicit namesake/architect/designer biography hop marker
+        if re.search(r"\b(?:birth\s+year|born)\b", query, re.I):
+            role_word = "architect" if "architect" in query.lower() else ("designer" if "designed" in query.lower() else "namesake")
+            subs.append(SubQuestion(label=f"{role_word} birth year", query=f"{subj} {role_word} born year", key_terms=_key_terms(f"{subj} {role_word} born year")))
+        if len(subs) >= 2:
+            return subs[:4]
 
     # Pattern B: "A ... edition before ..." / newest + prior edition
     if re.search(r"\b(?:edition\s+before|previous\s+edition|prior\s+edition)\b", query, re.I):

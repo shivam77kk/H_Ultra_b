@@ -178,6 +178,7 @@ async def _build_page_analysis(
             extra_json_payloads=page.extra_json,
             extra_warnings=page.warnings,
             query_as_of=qt.as_of,
+            raw_bytes=page.raw_bytes,
         )
         if not settings.replay_dir:
             await _hydrate_charts(analysis, account, deadline_at)
@@ -335,7 +336,7 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
                 "full_tokens": estimate_tokens(hit.snippet),
             }
         pg = await fetcher.fetch(hit.url, account=req.account, deadline_at=deadline_at)
-        if pg.error or not pg.body_text:
+        if pg.error or (not pg.body_text and not pg.raw_bytes):
             return {
                 "url": hit.url,
                 "title": hit.title,
@@ -356,6 +357,7 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
             extra_json_payloads=pg.extra_json,
             extra_warnings=pg.warnings,
             query_as_of=qt.as_of,
+            raw_bytes=pg.raw_bytes,
         )
         # Determine dominant provenance (if all slices are UGC, treat page as UGC!)
         provs = [s.provenance for s in analysis.slices]
@@ -697,8 +699,9 @@ async def health():
         "browser_enabled": settings.browser_enabled,
         "search_provider": settings.search_provider,
         "has_api_key": any(
-            [settings.you_api_key, settings.brave_api_key, settings.tavily_api_key, settings.serper_api_key, settings.exa_api_key]
+            [settings.you_api_key, settings.brave_api_key, settings.tavily_api_key, settings.serper_api_key, settings.exa_api_key, settings.searxng_url]
         ),
+        "has_searxng": bool(settings.searxng_url),
         "has_local_corpus": bool(settings.local_corpus_dir),
         "replay_mode": bool(settings.replay_dir),
     }

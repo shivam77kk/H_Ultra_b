@@ -16,7 +16,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from engine.browser import warm_browser
-from engine.cache import EngineCache, canonicalize_url
+from engine.cache import EngineCache, WatchStore, canonicalize_url
 from engine.config import settings
 from engine.models import Account, WarningItem, make_warning
 from engine.record import FlightRecorder
@@ -74,6 +74,8 @@ class FetchedPage:
     warnings: list[WarningItem] = field(default_factory=list)
     error: Optional[str] = None
     headers: dict[str, str] = field(default_factory=dict)
+    raw_bytes: bytes = b""
+    changed_diff: Optional[str] = None
 
 
 def validate_url(url: str) -> tuple[bool, str]:
@@ -232,9 +234,10 @@ def _discover_api_endpoints(html: str, base_url: str) -> list[str]:
 class Fetcher:
     """Async HTTP + JSON + pagination + warm Playwright fetcher with replay support."""
 
-    def __init__(self, cache: EngineCache, recorder: FlightRecorder) -> None:
+    def __init__(self, cache: EngineCache, recorder: FlightRecorder, watch_store: Optional[WatchStore] = None) -> None:
         self.cache = cache
         self.recorder = recorder
+        self.watch_store = watch_store if watch_store is not None else WatchStore(None if settings.replay_dir else settings.watch_state_path)
         self._client: Optional[httpx.AsyncClient] = None
         self._replay_map: dict[tuple[str, str], dict[str, Any]] = {}
         self._replay_url_map: dict[str, dict[str, Any]] = {}
@@ -281,8 +284,8 @@ class Fetcher:
         *,
         account: Optional[Account] = None,
         timeout_s: Optional[float] = None,
-        accept: str = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-    ) -> tuple[int, str, str, str, dict[str, str]]:
+        accept: str = "text/html,application/xhtml+xml,application/json,application/pdf;q=0.9,*/*;q=0.8",
+    ) -> tuple[int, str, str, str, dict[str, str], bytes]:
         if self._client is None:
             await self.start()
         assert self._client is not None
@@ -300,13 +303,17 @@ class Fetcher:
                 if total >= settings.max_fetch_bytes:
                     break
             raw = b"".join(chunks)
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            ctype = hdrs.get("content-type", "")
+            is_pdf = "application/pdf" in ctype.lower() or raw[:5] == b"%PDF-" or str(resp.url).lower().split("?")[0].endswith(".pdf")
+            if is_pdf:
+                return resp.status_code, str(resp.url), ctype or "application/pdf", "", hdrs, raw
             enc = resp.encoding or "utf-8"
             try:
                 text = raw.decode(enc, errors="replace")
             except LookupError:
                 text = raw.decode("utf-8", errors="replace")
-            hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            return resp.status_code, str(resp.url), hdrs.get("content-type", ""), text, hdrs
+            return resp.status_code, str(resp.url), ctype, text, hdrs, b""
 
     async def _follow_api_pagination(
         self,
@@ -324,7 +331,7 @@ class Fetcher:
                 break
             seen.add(cur_url)
             try:
-                status, final_u, ctype, text, _ = await self._http_get(
+                status, final_u, ctype, text, _, _ = await self._http_get(
                     cur_url, account=account, timeout_s=min(5.0, max(1.0, deadline_at - time.monotonic())), accept="application/json,text/html,*/*"
                 )
             except Exception:  # noqa: BLE001
@@ -414,11 +421,12 @@ class Fetcher:
             via = "http"
 
             # Step 1: plain async HTTP GET (with caller cookie if supplied)
+            raw_bytes = b""
             if not force_browser:
                 trace.append("http")
                 try:
                     rem = max(1.5, eff_deadline - time.monotonic())
-                    status, final_url, ctype, body, hdrs = await self._http_get(
+                    status, final_url, ctype, body, hdrs, raw_bytes = await self._http_get(
                         url, account=account, timeout_s=min(settings.fetch_timeout_s, rem)
                     )
                     if account and account.cookie.strip():
@@ -436,6 +444,20 @@ class Fetcher:
                         fetch_via="http", elapsed_ms=int((time.perf_counter() - t0) * 1000),
                         error=f"{type(exc).__name__}", escalation_trace=trace,
                     )
+
+            # Fast return for binary PDF documents (handled by PyMuPDF in engine/slice.py)
+            if raw_bytes:
+                trace.append("pdf")
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                pg_pdf = FetchedPage(
+                    url=url, final_url=final_url, status_code=status,
+                    content_type=ctype or "application/pdf", body_text="",
+                    fetch_via="http-pdf", elapsed_ms=elapsed_ms,
+                    escalation_trace=trace, headers=hdrs, raw_bytes=raw_bytes,
+                )
+                if status and status < 500:
+                    self.cache.fetches.set(cache_key, pg_pdf)
+                return pg_pdf
 
             locked, locked_reason = (True, "force_browser") if force_browser else detect_locked_or_empty(status, body)
 
@@ -501,6 +523,19 @@ class Fetcher:
                     )
                 )
 
+            # Blocker #8: report if this previously watched URL changed
+            changed_diff: Optional[str] = None
+            if status == 200 and body and not locked and not settings.replay_dir:
+                changed_diff = self.watch_store.check_and_update(
+                    final_url,
+                    acct_key,
+                    etag=hdrs.get("etag", ""),
+                    last_modified=hdrs.get("last-modified", ""),
+                    body_text=body,
+                )
+                if changed_diff:
+                    warnings.append(make_warning("other", changed_diff))
+
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             page = FetchedPage(
                 url=url,
@@ -516,6 +551,8 @@ class Fetcher:
                 extra_json=extra_json,
                 warnings=warnings,
                 headers=hdrs,
+                raw_bytes=raw_bytes,
+                changed_diff=changed_diff,
             )
             if status and status < 500:
                 self.cache.fetches.set(cache_key, page)
@@ -640,7 +677,7 @@ class Fetcher:
             await self.start()
         assert self._client is not None
 
-        order = [provider] if provider != "auto" else ["you", "brave", "tavily", "serper", "exa", "ddg"]
+        order = [provider] if provider != "auto" else ["you", "brave", "tavily", "serper", "exa", "searxng", "ddg"]
         for p in order:
             try:
                 if p == "you" and settings.you_api_key:
@@ -752,6 +789,28 @@ class Fetcher:
                     ]
                     if hits:
                         return hits, warnings, "exa"
+                elif p == "searxng" and settings.searxng_url:
+                    sx = settings.searxng_url.rstrip("/") + "/search"
+                    r = await self._client.get(
+                        sx,
+                        params={"q": query, "format": "json"},
+                        timeout=min(8.0, rem),
+                    )
+                    r.raise_for_status()
+                    data = r.json()
+                    hits = [
+                        SearchHit(
+                            url=h["url"],
+                            title=h.get("title") or h["url"],
+                            snippet=h.get("content", "")[:400],
+                            date=str(h.get("publishedDate") or "")[:10] if h.get("publishedDate") else None,
+                            source="searxng",
+                        )
+                        for h in (data.get("results") or [])[:max_results]
+                        if h.get("url")
+                    ]
+                    if hits:
+                        return hits, warnings, "searxng"
                 elif p == "ddg":
                     hits, blocked = await self._search_ddg_html(query, max_results=max_results, timeout_s=min(7.0, rem))
                     if blocked:

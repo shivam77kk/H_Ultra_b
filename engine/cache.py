@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -164,3 +167,79 @@ class EngineCache:
         self.role_by_url.clear()
         self.query_by_url.clear()
         self.slice_index.clear()
+
+
+class WatchStore:
+    """Blocker #8: tracks ETag, Last-Modified, and content hashes to report changes on revisited URLs."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self._path = path
+        self._state: dict[str, dict[str, Any]] = {}
+        self._loaded = False
+
+    def _load(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        if not self._path or not self._path.exists():
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self._state = data
+        except (OSError, json.JSONDecodeError):
+            self._state = {}
+
+    def _save(self) -> None:
+        if not self._path:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            # Keep bounded to last 500 watched URLs
+            if len(self._state) > 500:
+                items = list(self._state.items())[-500:]
+                self._state = dict(items)
+            self._path.write_text(json.dumps(self._state, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    def check_and_update(
+        self,
+        url: str,
+        account_key: str,
+        *,
+        etag: str = "",
+        last_modified: str = "",
+        body_text: str = "",
+    ) -> Optional[str]:
+        """Return a concise change summary if this (url, account) was seen before and changed."""
+        self._load()
+        key = f"{account_key}|{canonicalize_url(url)}"
+        norm = " ".join(re.sub(r"<[^>]+>", " ", body_text[:100_000]).split())
+        digest = hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        lines = [ln.strip() for ln in re.split(r"(?<=[.!?])\s+|\n+", norm) if len(ln.strip()) >= 8][:60]
+
+        prev = self._state.get(key)
+        diff_msg: Optional[str] = None
+        if prev and prev.get("sha256") != digest:
+            old_set = set(prev.get("sample_lines") or [])
+            new_set = set(lines)
+            added = [ln for ln in lines if ln not in old_set]
+            removed = [ln for ln in (prev.get("sample_lines") or []) if ln not in new_set]
+            parts: list[str] = []
+            if removed:
+                parts.append(f"removed '{removed[0][:70]}'")
+            if added:
+                parts.append(f"added '{added[0][:70]}'")
+            diff_msg = "Page changed since previous check" + (f": {'; '.join(parts)}" if parts else " (content hash updated).")
+            diff_msg = diff_msg[:290]
+
+        self._state[key] = {
+            "etag": etag,
+            "last_modified": last_modified,
+            "sha256": digest,
+            "sample_lines": lines[:25],
+            "checked_at": int(time.time()),
+        }
+        self._save()
+        return diff_msg
