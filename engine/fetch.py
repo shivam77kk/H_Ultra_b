@@ -934,9 +934,10 @@ class Fetcher:
                 self.cache.searches.set(search_ck, (merged, warnings, backend), ttl_s=120.0)
                 return merged, warnings, backend
 
+        # Track HTTP 402/429/432 cooldown on ALL providers inside fallback loop too (so serpapi stops stalling!)
         order = [provider] if provider != "auto" else ["you", "brave", "tavily", "serper", "serpapi", "exa", "searxng", "ddg"]
         for p in order:
-            if p in tried_in_fusion:
+            if p in tried_in_fusion or time.monotonic() < _provider_cooldown_until.get(p, 0.0):
                 continue
             try:
                 if p == "you" and settings.you_api_key:
@@ -1100,6 +1101,9 @@ class Fetcher:
                     elif hits:
                         return hits, warnings, "ddg"
             except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {402, 429, 432}:
+                    _provider_cooldown_until[p] = time.monotonic() + 600.0
+                    logger.warning("Search backend '%s' HTTP %s; cooling down 600s", p, exc.response.status_code)
                 warnings.append(make_warning("other", f"Search backend '{p}' unavailable: {type(exc).__name__}"))
 
         return [], warnings, "none"

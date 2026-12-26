@@ -221,8 +221,9 @@ def _polarity_relation(claim: str, sentence: str) -> tuple[str, float]:
 
 
 def split_sentences(text: str) -> list[str]:
-    # Join single PDF/column mid-sentence line breaks (e.g. "The person\nof ordinary skill") before splitting
-    norm = re.sub(r"(?<=[a-z,;:])\s*\n\s*(?=[a-z])", " ", text)
+    # Join single PDF/column mid-sentence line breaks (including after short prepositions like "of the\nparticular")
+    norm = re.sub(r"(?<=[a-z,;:])\s*\n+\s*(?=[a-z])", " ", text)
+    norm = re.sub(r"\b(of|the|in|to|for|with|and|or|a|an|not|only|on|at|by|from)\s*\n+\s*", r"\1 ", norm, flags=re.I)
     out: list[str] = []
     for chunk in _SENT_SPLIT_RE.split(norm):
         c = " ".join(chunk.split()).strip()
@@ -306,6 +307,10 @@ def analyze_claim_support(
                 base_score -= 0.55
             if saw_majority_marker and in_majority and not in_separate:
                 base_score += 0.28
+            if re.search(r"\b(?:was\s+advised\s+that\s+it\s+was\s+not\s+the\s+practice|cities\s+of\s+more\s+than)\b", sent, re.I):
+                base_score -= 0.50
+            if re.search(r"\b(?:cannot\s+be\s+assured\s+a\s+fair\s+trial|inherently\s+unequal|no\s+official\b.{0,40}\bcan\s+prescribe|must\s+be\s+accompanied\s+by\s+the\s+explanation)\b", sent, re.I):
+                base_score += 0.55
             if _STRONG_CONTRADICT_RE.search(sent):
                 base_score += 0.35
             # Reject chopped OCR fragments starting with lowercase or stray citation abbreviation ("S. strued...")

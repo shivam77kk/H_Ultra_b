@@ -536,9 +536,9 @@ async def _run_find_pipeline(
             if re.search(r"\b(?:finance|billing|budget|cost|procurement|cfo)\b", r_low):
                 role_search_q = f"{base_q_clean} pricing"
             elif re.search(r"\b(?:security|infosec|appsec|compliance|audit|ciso)\b", r_low):
-                role_search_q = f"{base_q_clean} security isolation compliance"
+                role_search_q = f"{base_q_clean} security isolation encryption key"
             elif re.search(r"\b(?:engineer|engineering|developer|backend|infra|sre|platform|architect)\b", r_low):
-                role_search_q = f"{base_q_clean} limits quotas documentation"
+                role_search_q = f"{base_q_clean} memory limits quotas documentation"
             else:
                 role_search_q = f"{req.query} {req.role.strip()}"
             main_res, role_res = await asyncio.gather(
@@ -581,11 +581,11 @@ async def _run_find_pipeline(
             elif re.search(r"\blts\b", req.query, re.I) and re.search(r"\brelease\s+notes\b", req.query, re.I):
                 m_pr = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
                 if m_pr:
-                    companion_q = f"{m_pr.group(1)} LTS supported versions release notes download"
-            elif re.search(r"\b(20\d{2})\s+(canadian)\s+census\b", req.query, re.I):
-                m_cn = re.search(r"\b(20\d{2})\s+(canadian)\s+census\b", req.query, re.I)
+                    companion_q = f"{m_pr.group(1)} LTS version history wikipedia download"
+            elif re.search(r"\b(20\d{2})\s+(canadian|united\s+states|u\.s\.)\s+census\b", req.query, re.I):
+                m_cn = re.search(r"\b(20\d{2})\s+(canadian|united\s+states|u\.s\.)\s+census\b", req.query, re.I)
                 if m_cn:
-                    companion_q = f"{m_cn.group(1)} {m_cn.group(2)} census population by province territory table wikipedia"
+                    companion_q = f"{m_cn.group(1)} {m_cn.group(2)} census population table site:en.wikipedia.org"
             elif re.search(r"\b\d+\s+U\.S\.\s+\d+\b", req.query, re.I):
                 m_us = re.search(r"^(.*?\b\d+\s+U\.S\.\s+\d+)", req.query, re.I)
                 if m_us:
@@ -593,7 +593,7 @@ async def _run_find_pipeline(
             elif re.search(r"\bv\.\s+[A-Z]", req.query) and re.search(r"\bf\.(?:2d|3d|4th)\b", req.query, re.I):
                 m_cs = re.search(r"^([A-Za-z][A-Za-z0-9.\s&'\-]{3,45}?\s+v\.\s+[A-Za-z0-9.\s&'\-]{2,35})", req.query)
                 if m_cs:
-                    companion_q = f"{m_cs.group(1).strip()} majority opinion holding full text"
+                    companion_q = f"{m_cs.group(1).strip()} opinion pdf site:uscourts.gov"
             if companion_q and time.monotonic() < deadline_at - 5.0:
                 main_res, comp_res = await asyncio.gather(
                     fetcher.search_open_web(req.query, max_results=10, deadline_at=deadline_at),
@@ -723,8 +723,8 @@ async def _run_find_pipeline(
                     )
                     hop_followed.append({"url": pl.url, "reason": "hop 1 link", "hop": 1})
 
-    # General prior-LTS sibling release notes discovery (e.g. Django download/ table reveals 4.2 LTS when query asks prior to latest LTS!)
-    if qt.wants_prior_edition and "lts" in req.query.lower() and not req.source and time.monotonic() < deadline_at - 4.0:
+    # General prior-LTS sibling release notes discovery (works for BOTH latest LTS and prior LTS!)
+    if (qt.wants_prior_edition or qt.wants_latest) and "lts" in req.query.lower() and not req.source and time.monotonic() < deadline_at - 4.0:
         lts_vers: set[tuple[int, int]] = set()
         for d_l in docs:
             for m_lt in re.finditer(r"\b(\d+)\.(\d+)\s+lts\b", f"{d_l.get('title', '')} {d_l.get('text', '')}", re.I):
@@ -734,6 +734,7 @@ async def _run_find_pipeline(
             prior_ver = f"{prior_maj}.{prior_min}"
             already_has = any(re.search(rf"/releases/{re.escape(prior_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs)
             if not already_has:
+                # Extract direct /releases/X.Y/ link from any fetched Django-like download/index page if present
                 m_prod = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
                 prod = m_prod.group(1) if m_prod else ""
                 if prod:
@@ -743,6 +744,23 @@ async def _run_find_pipeline(
                         if cu_p not in seen_urls:
                             seen_urls.add(cu_p)
                             docs.append(_hit_to_doc(ph))
+            # Synthesize direct versioned release URL when a sibling /releases/X.Y/ URL exists
+            # (covers both latest LTS and prior LTS without relying on /releases/ index pages).
+            if len(lts_vers) >= 2:
+                pick_pos = 1 if qt.wants_prior_edition else 0
+                pick_maj, pick_min = sorted(lts_vers, reverse=True)[pick_pos]
+                pick_ver = f"{pick_maj}.{pick_min}"
+                already_pick = any(re.search(rf"/releases/{re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs)
+                if not already_pick:
+                    for d_l in list(docs):
+                        m_sib = re.match(r"^(https?://[^/]+(?:/[^/]+)*?/releases/)(?:\d+\.\d+/?)?$", d_l.get("url", ""))
+                        if m_sib:
+                            sib_u = f"{m_sib.group(1)}{pick_ver}/"
+                            cu_s = canonicalize_url(sib_u)
+                            if cu_s not in seen_urls:
+                                seen_urls.add(cu_s)
+                                docs.insert(0, _hit_to_doc(SearchHit(url=sib_u, title=f"Release {pick_ver} notes", snippet=f"{pick_ver} LTS release notes", source="lts_sibling")))
+                            break
 
     # General per-version official announcement/release-log link extraction from release-index pages
     # (e.g. go.dev/doc/devel/release -> /doc/go1.24, ruby-lang.org/en/downloads/releases/ -> /en/news/.../ruby-3-4-0-released/,
@@ -811,6 +829,12 @@ async def _run_find_pipeline(
                     sorted_vs = sorted(ver_links.items(), key=lambda kv: (kv[1][0], kv[0]), reverse=True)
                     pick_idx = 1 if (qt.wants_prior_edition and len(sorted_vs) >= 2) else 0
                     (pmaj, pmin), (pdate, purl, psnip) = sorted_vs[pick_idx]
+                    # Prefer official /blog/goX.Y over /doc/goX.Y when available (carries exact publication date in lead!)
+                    if re.fullmatch(r"https://go\.dev/doc/go\d+\.\d+", purl, re.I):
+                        blog_cand = purl.replace("/doc/", "/blog/", 1)
+                        pg_bl = await fetcher.fetch(blog_cand, account=req.account, deadline_at=min(deadline_at - 1.5, time.monotonic() + 2.5))
+                        if not pg_bl.error and pg_bl.status_code == 200 and pg_bl.body_text:
+                            purl = blog_cand
                     cu_rel = canonicalize_url(purl)
                     if cu_rel not in seen_urls:
                         seen_urls.add(cu_rel)
@@ -826,6 +850,30 @@ async def _run_find_pipeline(
                                 )
                             ),
                         )
+
+    # Nobel / prize summary -> follow laureate /facts/ links directly when query asks for birth year!
+    if re.search(r"\b(?:birth|born|date\s+of\s+birth)\b", req.query, re.I) and not req.source and time.monotonic() < deadline_at - 3.5:
+        sum_cands = [d_s["url"] for d_s in docs[:4] if re.search(r"/prizes/[^/]+/\d{4}/summary/?$", str(d_s.get("url", "")).lower())]
+        if sum_cands:
+            pg_s = await fetcher.fetch(sum_cands[0], account=req.account, deadline_at=min(deadline_at - 2.0, time.monotonic() + 2.8))
+            if not pg_s.error and pg_s.status_code == 200 and pg_s.body_text:
+                from urllib.parse import urljoin as _u_j_nb
+                fact_links = list(dict.fromkeys(re.findall(r'href=["\']([^"\']*?/prizes/[^/]+/\d{4}/[^/"\']+/facts/?)["\']', pg_s.body_text, re.I)))
+                abs_fls = [_u_j_nb(pg_s.final_url or sum_cands[0], fl) for fl in fact_links[:3]]
+                fl_pages = await asyncio.gather(
+                    *[fetcher.fetch(u_f, account=req.account, deadline_at=min(deadline_at - 1.5, time.monotonic() + 2.5)) for u_f in abs_fls],
+                    return_exceptions=True,
+                )
+                for abs_fl, pg_fl in zip(abs_fls, fl_pages):
+                    cu_fl = canonicalize_url(abs_fl)
+                    if cu_fl not in seen_urls:
+                        seen_urls.add(cu_fl)
+                        slug_n = abs_fl.rstrip("/").split("/")[-2].replace("-", " ").title()
+                        snip_fl = f"Nobel prize facts biography born {slug_n}"
+                        if not isinstance(pg_fl, BaseException) and not pg_fl.error and pg_fl.body_text:
+                            raw_fl = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", pg_fl.body_text[:40000], flags=re.S | re.I)
+                            snip_fl = " ".join(re.sub(r"<[^>]+>", " ", raw_fl).split())[:900]
+                        docs.insert(0, _hit_to_doc(SearchHit(url=abs_fl, title=f"{slug_n} — Facts", snippet=snip_fl, source="nobel_facts")))
 
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None
@@ -897,7 +945,7 @@ async def _run_find_pipeline(
             cache.remember_role(d["raw_url"], acct_key, req.role)
             cache.remember_query(d["raw_url"], acct_key, req.query)
         out_url = d["url"]
-        out_url = re.sub(r"^(https://(?:www\.)?rfc-editor\.org/rfc/rfc\d+)/?$", r"\1.html", out_url, flags=re.I)
+        out_url = re.sub(r"^(https?://(?:www\.)?rfc-editor\.org/(?:rfc|info)/rfc\d+)(?:/|\?.*|#.*)?$", lambda m: f"{m.group(1).replace('/info/', '/rfc/')}.html", out_url, flags=re.I)
         if "?" in out_url and re.search(r"(?:utm_|srsltid=|fbclid=|gclid=|mc_cid=|mc_eid=)", out_url, re.I):
             from urllib.parse import parse_qsl, urlencode, urlunsplit
             sp = urlsplit(out_url)
@@ -995,7 +1043,19 @@ async def inspect_endpoint(req: InspectRequest):
             timeout=16.5,
         )
     except asyncio.TimeoutError:
-        return make_error("internal", "Timed out inspecting URL within 20s budget.", 504)
+        err_resp = make_error("internal", "Timed out inspecting URL within 20s budget.", 504)
+        _fire_and_forget(
+            recorder.record_event(
+                endpoint="/inspect",
+                request_data=req.model_dump(),
+                response_data={"error": {"code": "internal", "message": "Timed out inspecting URL within 20s budget."}},
+                account_key=acct_key,
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                status_code=504,
+                meta={"timeout": True},
+            )
+        )
+        return err_resp
     if err_resp is not None or analysis is None:
         return err_resp
 
@@ -1108,12 +1168,23 @@ async def inspect_endpoint(req: InspectRequest):
             sr = analysis.slices[idx_r]
             if sr.kind != "table" or sr.tokens > 95 or "table summary:" in sr.title.lower():
                 continue
+            if re.search(r"wikipedia\s*—\s*table", sr.title.lower()) and not re.search(r"\|\s*(?:gf|ga|total|gold|silver|bronze|population)\s*\|", sr.content.lower()):
+                continue
             if re.search(r"\b(?:year\s+wise|navigation|all\s+games)\b", sr.heading.lower()):
                 continue
+            ent = ""
             m_ent = re.search(r"(?:Table row|Record):\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z0-9][A-Za-z0-9,\s\-]{2,34}?)(?:\s*[‡*†(]|$)", sr.title)
-            if not m_ent:
+            if m_ent:
+                ent = m_ent.group(1).strip()
+            # When table row title is generic ("row 129"), use the first cell of the Markdown data row (e.g. "UTF-16BE")!
+            if not ent or re.fullmatch(r"row\s+\d+", ent, re.I):
+                md_lines = [ln.strip() for ln in sr.content.splitlines() if ln.strip().startswith("|")]
+                if len(md_lines) >= 3:
+                    first_cell = md_lines[2].strip("|").split("|")[0].strip()
+                    if 2 <= len(first_cell) <= 34:
+                        ent = first_cell
+            if not ent:
                 continue
-            ent = m_ent.group(1).strip()
             ent_l = ent.lower()
             if ent_l in seen_ents or ent_l in _generic_row_stop or (re.fullmatch(r"\d{1,4}", ent_l) and not re.search(rf"\b{re.escape(ent_l)}\b", q_low_m)):
                 continue
@@ -1343,6 +1414,17 @@ async def open_endpoint(req: OpenRequest):
                 timeout=16.0,
             )
         except asyncio.TimeoutError:
+            _fire_and_forget(
+                recorder.record_event(
+                    endpoint="/open",
+                    request_data=req.model_dump(),
+                    response_data={"error": {"code": "internal", "message": "Timed out opening slice within 20s budget."}},
+                    account_key=acct_key,
+                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    status_code=504,
+                    meta={"timeout": True},
+                )
+            )
             return make_error("internal", "Timed out opening slice within 20s budget.", 504)
         if err_resp is not None or analysis is None:
             return err_resp

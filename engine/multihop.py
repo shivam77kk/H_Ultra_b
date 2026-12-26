@@ -16,8 +16,7 @@ _MULTIHOP_CUE_RE = re.compile(
     r"\bhow\s+old\s+was\s+.+?\s+when\b|"
     r"\bwhen\s+the\s+(?:person|founder|author|explorer|creator|namesake|architect|designer)\b|"
     r"\bnamed\s+(?:after|for)\b|\bnamesake\b|\bdesigned\s+(?:the|by)\b|\barchitect\b|"
-    r"\bcompare\b|\bminus\b|\bdifference\s+between\b|\bseparate\b.{0,40}\byear|"
-    r"\bedition\s+before\b)",
+    r"\bcompare\b|\bminus\b|\bdifference\s+between\b|\bseparate\b.{0,40}\byear)",
     re.I,
 )
 _TRAILING_INSTR_RE = re.compile(

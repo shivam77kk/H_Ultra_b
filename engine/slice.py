@@ -609,9 +609,11 @@ def analyze_pdf(
 
         for p_idx in page_indices:
             page = doc[p_idx]
-            # 1. Extract structured tables on page first (skip slow table finder on text-only court report PDFs!)
-            is_court_pdf = bool(re.search(r"usrep|supreme|circuit|opinion|v\.", f"{eff_url} {doc_title}", re.I))
-            if not is_court_pdf:
+            # 1. Extract structured tables on page first (skip slow table finder on text-only court report PDFs
+            # and huge >60-page proceedings front-matter PDFs so 153-page ACL volumes finish in <3s, never 504!)
+            is_court_pdf = bool(re.search(r"usrep|supreme|circuit|opinion|opndir|v\.", f"{eff_url} {doc_title}", re.I))
+            is_huge_proc_pdf = len(doc) > 60 and bool(re.search(r"acl|proceedings|front[-_]?matter|anthology", f"{eff_url} {doc_title}", re.I))
+            if not is_court_pdf and not is_huge_proc_pdf:
                 try:
                     tf = page.find_tables()
                     for t_idx, tbl in enumerate(tf.tables[:8]):
