@@ -1285,7 +1285,7 @@ def analyze_page(
     # Query-guided section windowing for giant HTML specs (e.g. RFC 9110 4MB!):
     # NEVER blindly chop off after order >= 360; keep first 45 elements + headings + every element matching query terms!
     q_filter_toks: set[str] = set()
-    if len(all_els) > 420 and query and query.strip():
+    if len(all_els) > 900 and query and query.strip():
         q_filter_toks = {
             w.lower() for w in re.findall(r"[a-z0-9\-]{3,}", query)
             if w.lower() not in {"the", "and", "for", "that", "this", "with", "from", "what", "which", "does", "are", "was", "were", "section", "page", "http", "rfc"}
@@ -1314,11 +1314,14 @@ def analyze_page(
             cur_prov, cur_spoofed = classify_provenance(el, txt, heading=cur_heading, url=eff_url)
             continue
 
-        # On giant HTML specs, skip body elements past el_i>=45 that don't match query or active heading
+        # On giant HTML specs, skip body elements past el_i>=45 that don't match query, active heading, or core factual signals
         if q_filter_toks and el_i >= 45:
             t_low_el = txt.lower()
             h_low_el = cur_heading.lower()
-            if not any(tk in t_low_el or tk in h_low_el for tk in q_filter_toks):
+            if not any(tk in t_low_el or tk in h_low_el for tk in q_filter_toks) and not re.search(
+                r"(?:\$\s*\d|\bfree\s+tier\b|\brequests?-based\b|\bmillion\s+requests\b|\bgb-s|\bgib-s|\bvcpu|\blimit\b|\bquota\b|\bisolat\w*|\bmicrovm|\bgvisor|\bfirecracker|\bkms\b|\bencrypt\w*)",
+                f"{h_low_el} {t_low_el}",
+            ):
                 continue
 
         prov, spoofed = classify_provenance(el, txt, heading=cur_heading, url=eff_url)

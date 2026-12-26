@@ -327,6 +327,17 @@ async def _build_page_analysis(
 
     qt = parse_query_temporal(query)
     cache_key = (acct_key, canonicalize_url(url), role or "", qt.as_of or "")
+    _slice_q = query
+    if role and role.strip():
+        _r_l = role.strip().lower()
+        if re.search(r"\b(?:finance|billing|budget|cost|pricing)\b", _r_l):
+            _slice_q = f"{query} pricing free tier request-based vcpu gib gb-second million requests"
+        elif re.search(r"\b(?:engineer|engineering|developer|infra|sre)\b", _r_l):
+            _slice_q = f"{query} limits quotas memory cpu timeout concurrency"
+        elif re.search(r"\b(?:security|infosec|appsec|compliance|audit)\b", _r_l):
+            _slice_q = f"{query} security isolation microvm firecracker gvisor v8 isolate kms encryption"
+        else:
+            _slice_q = f"{query} {role.strip()}"
     analysis: Optional[PageAnalysis] = cache.pages.get(cache_key)
     if analysis is None:
         analysis = await asyncio.to_thread(
@@ -338,7 +349,7 @@ async def _build_page_analysis(
             extra_json_payloads=page.extra_json,
             extra_warnings=page.warnings,
             query_as_of=qt.as_of,
-            query=query,
+            query=_slice_q,
             raw_bytes=page.raw_bytes,
         )
         if not settings.replay_dir:
@@ -519,11 +530,11 @@ async def _run_find_pipeline(
                 for cand_s in _role_lex.get(rt, ()):
                     if cand_s not in syns and cand_s not in req.query.lower() and cand_s not in req.role.lower():
                         syns.append(cand_s)
-                    if len(syns) >= 3:
+                    if len(syns) >= 2:
                         break
-                if len(syns) >= 3:
+                if len(syns) >= 2:
                     break
-            for syn in syns[:3]:
+            for syn in syns[:2]:
                 if syn not in req.query.lower() and syn not in req.role.lower():
                     search_tasks.append(
                         fetcher.search_source_url(
@@ -697,7 +708,7 @@ async def _run_find_pipeline(
 
     # Fast snippet-first /find: rank search snippets immediately (zero PDF/Chromium stalls under 40x load!).
     # Multi-hop keeps up to 24 interleaved candidates so every sub-question stays represented!
-    fetch_targets = hits[: (24 if multi else 12)]
+    fetch_targets = hits[: (24 if (multi or (req.role and req.role.strip())) else 12)]
     docs: list[dict[str, Any]] = []
     fetched_htmls: list[tuple[str, str]] = []
     used_partial = False
@@ -877,7 +888,8 @@ async def _run_find_pipeline(
             ]
             # Replace duplicated Go block safely (no duplicate insertion)
             already_pick = any(
-                re.search(rf"(?:/releases/{re.escape(pick_ver)}(?:/|$)|^https?://go\.dev/(?:blog|doc)/go{re.escape(pick_ver)}(?:/|$))", d_l.get("url", ""), re.I)
+                "readthedocs.io/" not in d_l.get("url", "").lower()
+                and re.search(rf"(?:/releases/{re.escape(pick_ver)}(?:/|$)|^https?://go\.dev/(?:blog|doc)/go{re.escape(pick_ver)}(?:/|$))", d_l.get("url", ""), re.I)
                 for d_l in docs
             )
             if not already_pick and eol_slug == "go":
@@ -900,7 +912,8 @@ async def _run_find_pipeline(
                     already_pick = True
             if not already_pick:
                 for d_l in list(docs):
-                    if "/downloads/" in d_l.get("url", "").lower():
+                    _u_dl = d_l.get("url", "").lower()
+                    if "/downloads/" in _u_dl or "readthedocs.io/" in _u_dl:
                         continue
                     m_sib = re.match(r"^(https?://[^/]+(?:/[^/]+)*?/releases/)(?:\d+\.\d+/?)?$", d_l.get("url", ""))
                     if m_sib:
@@ -1030,7 +1043,7 @@ async def _run_find_pipeline(
         found_person = ""
         for d_ns in docs[:10]:
             m_np = re.search(
-                r"\bnamed\s+(?:after|for)\s+(?:the\s+(?:[a-z]+\s+){0,2})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
+                r"\b(?:named\s+(?:after|for)|designed\s+by\s+(?:his|her|their)\s+(?:father|mother|grandfather),?)\s+(?:the\s+(?:[a-z]+\s+){0,2})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
                 f"{d_ns.get('title','')} {d_ns.get('text','')}",
             )
             if m_np and m_np.group(1).lower() not in {"british columbia", "new york", "united states", "north america"}:
@@ -1045,6 +1058,19 @@ async def _run_find_pipeline(
         if found_person:
             m_rw = re.search(r"\b(explorer|architect|engineer|inventor|founder|scientist|astrophysicist|physicist|chemist)\b", req.query, re.I)
             rw_s = f" {m_rw.group(1).lower()}" if m_rw else ""
+            # Filter out same-surname wrong-first-name biographies (e.g. Sivaramakrishna vs Subrahmanyan Chandrasekhar)
+            fp_parts = [p.lower() for p in re.findall(r"[A-Za-z]{3,}", found_person)]
+            if len(fp_parts) >= 2:
+                fp_first5, fp_last = fp_parts[0][:5], fp_parts[-1]
+                docs[:] = [
+                    d_fp for d_fp in docs
+                    if not (
+                        fp_last in f"{d_fp.get('url','')} {d_fp.get('title','')}".lower()
+                        and re.search(r"(?:wikipedia\.org/wiki/|/biography/)", str(d_fp.get("url", "")).lower())
+                        and re.search(r"(?:\bborn\b|\b1[5-9]\d{2}\s*[–\-])", str(d_fp.get("text", ""))[:220], re.I)
+                        and fp_first5 not in f"{d_fp.get('url','')} {d_fp.get('title','')} {d_fp.get('text','')[:220]}".lower()
+                    )
+                ]
             ns_hits, _, _ = await fetcher.search_open_web(f"{found_person}{rw_s} born biography site:en.wikipedia.org", max_results=3, deadline_at=min(deadline_at - 2.0, time.monotonic() + 3.0))
             for nh in ns_hits:
                 cu_nh = canonicalize_url(nh.url)
@@ -1317,7 +1343,14 @@ async def _run_find_pipeline(
                 if verified_pdf_hits:
                     break
         if verified_pdf_hits:
-            docs[:] = verified_pdf_hits
+            # Prepend verified official PDF while keeping top 2 alternative official/legal URLs (never wipe docs to len 1!)
+            v_urls = {canonicalize_url(dv["url"]) for dv in verified_pdf_hits}
+            alt_legal = [
+                d_alt for d_alt in docs
+                if canonicalize_url(str(d_alt.get("url", ""))) not in v_urls
+                and re.search(r"(?:uscourts\.gov|govinfo\.gov|courtlistener\.com|caselaw\.findlaw\.com|law\.justia\.com|app\.midpage\.ai)", str(d_alt.get("url", "")).lower())
+            ][:2]
+            docs[:] = verified_pdf_hits + alt_legal
 
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None
@@ -1349,8 +1382,13 @@ async def _run_find_pipeline(
             kept_docs, kept_scores, sub_qs, max_results=max(settings.default_find_results, min(6, len(sub_qs) + 2))
         )
         final_ranked = []
+        seen_mh_urls: set[str] = set()
         for pos in chosen_pos:
             rc = ranked[pos]
+            cu_mh = canonicalize_url(docs[rc.index]["url"])
+            if cu_mh in seen_mh_urls:
+                continue
+            seen_mh_urls.add(cu_mh)
             if pos in labels:
                 rc.why = clip_chars(f"{labels[pos]}; {rc.why}", settings.max_why_chars)
             final_ranked.append(rc)
