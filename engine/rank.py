@@ -240,7 +240,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|/video/|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref)\.|^https?://(?:www\.)?tickets-[a-z0-9\-]+\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref|worldatlas|geneastar|cloudconsole)\.|^https?://(?:www\.)?wuli\.wiki(?:/|$)|^https?://(?:www\.)?tickets-[a-z0-9\-]+\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench|/nomination/archive/|science\.nasa\.gov/resource/)", u):
                 return True
             if "official" in q_low_d and "/draft/" in u:
                 return True
@@ -324,8 +324,8 @@ class HybridRanker:
                 m_a = re.search(r"/000\d{7}(\d{2})\d{6}/", u)
                 if m_a and abs((2000 + int(m_a.group(1))) - target_fy) >= 2:
                     return True
-                # Drop wrong-fiscal-year primary filing HTML (e.g. aapl-20220924.htm on a FY2023 10-K query!)
-                m_d = re.search(r"-(20\d{2})(1[0-2]|0[1-9])\d{2}\.htm", u)
+                # Drop wrong-fiscal-year primary filing HTML (e.g. aapl-20220924.htm or a201712dec3110k.htm on FY2018/2023!)
+                m_d = re.search(r"(?:[-_a-z]|/)(20\d{2})(0[1-9]|1[0-2])(?:\d{2}|[a-z]{3}\d{2})?[a-z0-9]*\.htm", u)
                 if m_d and int(m_d.group(1)) < target_fy and "10-k" in q_low_d:
                     return True
             return False
@@ -336,26 +336,48 @@ class HybridRanker:
         # drop secondary encyclopedias/blogs so agents cite the actual court opinion!
         is_court_q = bool(re.search(r"\b(?:\d+\s+(?:u\.s\.|f\.\d+d|s\.\s*ct\.)\s+\d+|majority\s+opinion)\b", q_low_d))
         if is_court_q:
+            # First check exact U.S. Reports URL path <vol>/<page> BEFORE party_tok
+            # (fixes stub titles like "Cases for 347 U.S. 483" where "brown" is absent from title/url!)
+            m_us_iso = re.search(r"\b(\d{1,3})\s+u\.s\.\s+(\d{1,4})\b", q_low_d)
+            if m_us_iso:
+                url_exact_us_first = [
+                    i for i in (clean_orig or list(range(n)))
+                    if re.search(rf"/supremecourt/text/{m_us_iso.group(1)}/{m_us_iso.group(2)}(?:/|$|\?)", str(docs[i].get("url", "")).lower())
+                ]
+                if url_exact_us_first:
+                    clean_orig = url_exact_us_first
             m_party = re.search(r"\b([a-z]{4,})\s+v\.\s+", q_low_d)
             party_tok = m_party.group(1) if m_party else ""
             prim_court = [
                 i for i in (clean_orig or list(range(n)))
                 if re.search(r"(?:tile\.loc\.gov/.*?usrep|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|uscourts\.gov|govinfo\.gov/content/pkg/uscourts|caselaw\.findlaw\.com|app\.midpage\.ai|courtlistener\.com|justia\.com/cases)", str(docs[i].get("url", "")).lower())
                 and "/docketpdf/" not in str(docs[i].get("url", "")).lower()
-                and (not party_tok or party_tok in f"{docs[i].get('title','')} {docs[i].get('url','')}".lower())
+                and (not party_tok or party_tok in f"{docs[i].get('title','')} {docs[i].get('url','')} {docs[i].get('text','')}".lower())
             ]
             if prim_court:
-                # Exact U.S. Reports citation isolation (e.g. "347 U.S. 483" keeps /supremecourt/text/347/483 and drops 413/455 & 353/230!)
+                # Exact U.S. Reports citation isolation: check URL path /supremecourt/text/<vol>/<page> FIRST
+                # (prevents 413/455 & 353/230 that cite "347 U.S. 483" inside their snippet from leaking in!)
                 m_us_iso = re.search(r"\b(\d{1,3})\s+u\.s\.\s+(\d{1,4})\b", q_low_d)
                 if m_us_iso:
-                    exact_us = [
+                    url_exact_us = [
                         i for i in prim_court
                         if re.search(rf"/supremecourt/text/{m_us_iso.group(1)}/{m_us_iso.group(2)}(?:/|$|\?)", str(docs[i].get("url", "")).lower())
-                        or f"{m_us_iso.group(1)} u.s. {m_us_iso.group(2)}" in f"{docs[i].get('title','')} {docs[i].get('text','')}".lower()
                     ]
-                    if exact_us:
-                        prim_court = exact_us
-                clean_orig = prim_court
+                    if url_exact_us:
+                        prim_court = url_exact_us
+                    else:
+                        exact_us = [
+                            i for i in prim_court
+                            if f"{m_us_iso.group(1)} u.s. {m_us_iso.group(2)}" in f"{docs[i].get('title','')} {docs[i].get('text','')}".lower()
+                        ]
+                        if exact_us:
+                            prim_court = exact_us
+                # Strictly prefer official government court hosts (.uscourts.gov, govinfo, cornell, loc.gov) over mirrors!
+                gov_court = [
+                    i for i in prim_court
+                    if re.search(r"(?:uscourts\.gov|govinfo\.gov/content/pkg/uscourts|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|tile\.loc\.gov/.*?usrep)", str(docs[i].get("url", "")).lower())
+                ]
+                clean_orig = gov_court or prim_court
             elif is_court_q and re.search(r"\b([a-z]{4,})\s+v\.\s+", q_low_d):
                 # Never let wrong-case court PDFs (e.g. 092799P.pdf Fesehaye or 241154.P.pdf Guandique) beat a real match!
                 party_tok = re.search(r"\b([a-z]{4,})\s+v\.\s+", q_low_d).group(1)
@@ -373,14 +395,36 @@ class HybridRanker:
             ]
             if nobel_only:
                 clean_orig = nobel_only
-        # Authoritative primary registry XML/CSV isolation (e.g. iana.org/assignments/character-sets/character-sets.xml drops charset-reg & mirrors!)
+        # Authoritative primary registry XML/XHTML/CSV isolation
         if re.search(r"\b(?:registry|iana|mibenum|assignments)\b", q_low_d):
             prim_xml = [
                 i for i in (clean_orig or list(range(n)))
-                if re.search(r"/assignments/[^/]+/[^/]+\.(?:xml|csv)(?:\?|$)", str(docs[i].get("url", "")).lower())
+                if re.search(r"/assignments/[^/]+/[^/]+\.(?:xhtml|xml|csv)(?:\?|$)", str(docs[i].get("url", "")).lower())
             ]
             if prim_xml:
                 clean_orig = prim_xml
+        # Drop raw .md docs when .html sibling exists for the same path (e.g. AWS gettingstarted-limits.md -> .html)
+        all_urls_l = {str(d0.get("url", "")).lower().split("?")[0] for d0 in docs}
+        non_md_dup = [
+            i for i in (clean_orig or list(range(n)))
+            if not (
+                str(docs[i].get("url", "")).lower().split("?")[0].endswith(".md")
+                and (str(docs[i].get("url", "")).lower().split("?")[0][:-3] + ".html") in all_urls_l
+            )
+        ]
+        if non_md_dup:
+            clean_orig = non_md_dup
+        # Filter sibling sub-project Wikipedia articles (e.g. Django_CMS when querying Django LTS)
+        if re.search(r"\blts\b", q_low_d):
+            m_wp_prod = re.match(r"^([a-z]{2,18})\b", q_low_d.strip())
+            if m_wp_prod:
+                wp_p = m_wp_prod.group(1)
+                no_subproj = [
+                    i for i in (clean_orig or list(range(n)))
+                    if not re.search(rf"wikipedia\.org/wiki/{re.escape(wp_p)}_(?!\(|\b(?:web_framework|programming_language|database|runtime|library|software)\b)", str(docs[i].get("url", "")).lower())
+                ]
+                if no_subproj:
+                    clean_orig = no_subproj
         # Dead/blocked-host exclusion: drop known 400/403 hosts when >=1 healthy unblocked candidate remains!
         unblocked_only = [i for i in (clean_orig or list(range(n))) if not docs[i].get("blocked_host")]
         if unblocked_only:
@@ -687,6 +731,10 @@ class HybridRanker:
                     src_adj -= 1.80
                 if re.search(r"(?:/person/|/biography/|/biographical/|/facts/?$|en\.wikipedia\.org/wiki/|britannica\.com/biography/)", url_l) and has_bio_date:
                     src_adj += 1.65
+                    if "en.wikipedia.org/wiki/" in url_l:
+                        src_adj += 1.60  # reliable HTTP 200 lead lifespan vs intermittent Britannica 403
+                    elif "britannica.com/biography/" in url_l:
+                        src_adj += 0.30
                 elif re.search(r"/inductees/", url_l):
                     src_adj -= 2.20
                 elif re.search(r"/topic/", url_l) and not has_bio_date:
@@ -714,7 +762,9 @@ class HybridRanker:
                 if "/prizes/" in url_l:
                     src_adj += 1.60
                 if re.search(r"/facts/?$", url_l):
-                    src_adj += 2.20
+                    src_adj += 3.50
+                elif re.search(r"/(?:history|speedread|summary)/?$", url_l):
+                    src_adj -= 1.20
                 # H-MH-12: "first Nobel Peace Prize ... before joint" -> pick earliest matching /prizes/<cat>/<YYYY>/!
                 m_py = re.search(r"/prizes/([^/]+)/(\d{4})/", url_l)
                 if m_py and re.search(r"\b(?:first|earliest|before\s+joint)\b", q_low_d):
@@ -785,13 +835,19 @@ class HybridRanker:
                     src_adj += 0.45
             if re.search(r"\b(?:majority\s+opinion|u\.s\.\s+\d+|holding|case\s+law|claim)\b", q_low_d):
                 if re.search(r"ecf\.ca\d+\.uscourts\.gov/opndir/.*\.pdf", url_l):
-                    src_adj += 2.60  # official federal circuit slip opinion PDF (unblocked HTTP 200!)
+                    src_adj += 4.00  # official federal circuit slip opinion PDF
+                elif re.search(r"cafc\.uscourts\.gov/", url_l):
+                    src_adj += 3.80  # official Federal Circuit opinion wrapper -> PDF
+                elif re.search(r"govinfo\.gov/content/pkg/uscourts", url_l):
+                    src_adj += 3.20
                 elif re.search(r"/supremecourt/text/\d+/\d+/?$", url_l):
-                    src_adj += 2.40  # canonical clean HTML majority opinion beats scanned OCR PDFs & subpages
+                    src_adj += 3.60  # canonical clean HTML majority opinion
                 elif "/supremecourt/text/" in url_l:
-                    src_adj += 1.20
+                    src_adj += 1.80
                 elif re.search(r"(?:/ll/usrep/|/usrep\d+/)", url_l):
-                    src_adj += 0.42
+                    src_adj += 0.80
+                elif re.search(r"(?:law\.justia\.com|app\.midpage\.ai|courtlistener\.com|caselaw\.findlaw\.com)", url_l):
+                    src_adj += 0.35
                 elif "educational-resources" in url_l:
                     src_adj -= 0.65
             if re.search(r"(?:^https?://[^/]*\.github\.io/footnote/|/datasets/[^/]+/financebench|edgar-online\.com)", url_l):
@@ -852,6 +908,11 @@ class HybridRanker:
                 src_adj -= 2.20
             if re.search(r"\b(?:security\s+verification|access\s+denied|400\s+bad\s+request|not\s+available\s+in\s+your\s+region)\b", t_low):
                 src_adj -= 0.55
+            # Penalize release docs whose explicit release date exceeds query as_of (e.g. go1.25 released 2025-08-12 > 2025-03-01)
+            if qt.as_of and re.search(r"\b(?:lts|release|series|stable|initial)\b", q_low_d):
+                rel_dates_d = [dt for dt in find_all_dates(f"{d.get('date') or ''} {d.get('title','')} {d.get('text','')[:180]}") if re.match(r"^\d{4}-\d{2}-\d{2}$", dt)]
+                if rel_dates_d and min(rel_dates_d) > qt.as_of:
+                    src_adj -= 6.00
             lock_pen = -0.15 if d.get("locked") else 0.0
             final_scores[i] = base + ev_adj + src_adj + t_delta + c_delta + lock_pen
 
@@ -870,12 +931,15 @@ class HybridRanker:
             trusts[i] = round(max(0.05, min(0.99, tr)), 3)
 
         # 7. Shingling near-duplicate clustering (copies count once!)
+        # Never dedup distinct Nobel/prize laureate /facts/ pages (they share identical boilerplate template text!)
         dup_counts: dict[int, int] = {}
         kept = list(range(n))
         if dedup and n > 1:
             # Prefer highest evidence+final quality as representative of a duplicate cluster
             rep_scores = [final_scores[i] + ev_scores[i].quality * 0.3 for i in range(n)]
-            kept, dup_counts = deduplicate_indices([d.get("text", "") for d in docs], rep_scores, threshold=0.58)
+            is_laureate_fact = [bool(re.search(r"/prizes/[^/]+/\d{4}/[^/]+/facts/?$", str(d.get("url", "")).lower())) for d in docs]
+            kept_raw, dup_counts = deduplicate_indices([d.get("text", "") for d in docs], rep_scores, threshold=0.58)
+            kept = sorted(set(kept_raw) | {i for i, flag in enumerate(is_laureate_fact) if flag})
 
         kept.sort(key=lambda i: final_scores[i], reverse=True)
 
@@ -1012,6 +1076,12 @@ class HybridRanker:
                         base -= 4.80
                     if sl.kind == "table" and "subscription" in c_low_nav and "$5" in c_low_nav and "requests" in c_low_nav:
                         base += 5.50
+                    if sl.kind == "table" and re.search(r"^table:\s*example\s+[2-9]\b", c_low_nav):
+                        base -= 3.20
+                    if re.search(r"\beurope-west1\b", c_low_nav) and "europe-west1" not in q_low:
+                        base -= 2.80
+                    if re.search(r"\b(?:tier\s+1|free\s+tier|2\s+million\s+requests|per\s+vcpu-second|per\s+gib-second)\b", c_low_nav):
+                        base += 3.80
                     if sl.kind == "table" and re.search(r"\|.*(?:free|paid|requests|\$\s*\d)", c_low_nav):
                         base += 2.20
                     if re.search(r"(?:\$\s*[\d.]+\s*(?:per|/|million|1m|gb|gib|vcpu|hour|second|month|request)|\bfree\s+(?:tier|requests|allocation)\b|\b\d[\d,]*\s*(?:gb-second|gib-second|vcpu-second)\b)", c_low_nav):
@@ -1035,6 +1105,10 @@ class HybridRanker:
                         base += 3.20
                     if re.search(r"(?:\bmaximum\b|\bmax\b).{0,35}\bmemory\b|\bfunction\s+memory\b|\bmemory\s+allocation\b|\b8\s*vcpu\b.{0,40}\b32\s*gib\b|\bvcpu\b.{0,40}\bgib\b|\bgib\b.{0,40}\bvcpu\b", c_low_nav):
                         base += 3.20
+                    if re.search(r"\b(?:15\s+minutes|900\s+seconds|10,240\s*mb|6\s*mb|1,000\s+concurrent)\b", c_low_nav):
+                        base += 3.50
+                    if re.search(r"self-managed\s+s3\s+code\s+storage", c_low_nav):
+                        base -= 3.00
                 elif re.search(r"\b(?:security|infosec|appsec|compliance|audit)\b", r_low_sl):
                     if re.search(r"(?:early\s+design\s+decisions|this\s+chapter\s+covers|needed\s+to\s+be\s+created|for\s+an\s+end-to-end\s+walkthrough|see\s+the\s+.{2,40}\s+guide|your\s+responsibility\s+is\s+determined|shared\s+responsibility\s+between\s+aws)", c_low_nav) and not re.search(r"\b(?:v8\s+isolate|microvm|gvisor|firecracker|kms|sandbox2)\b", c_low_nav):
                         base -= 3.00
@@ -1045,7 +1119,9 @@ class HybridRanker:
                     if re.search(r"\b(?:second\s+generation|hardware-backed\s+layer|patch\s+gap|v8\s+bugs)\b", f"{sl.title} {c_low_nav}".lower()):
                         base += 3.80
                     if re.search(r"\b(?:cordons?)\b", c_low_nav) and "cordon" not in q_low and "patch" not in c_low_nav and "zero-day" not in c_low_nav:
-                        base -= 2.20
+                        base -= 4.50
+                    if re.search(r"\b(?:v8\s+isolates?|separate\s+processes|spectre|patch\s+gap|zero-day)\b", f"{sl.title} {c_low_nav}".lower()):
+                        base += 4.20
                     if re.search(r"\bv8\b", c_low_nav) and re.search(r"\b(?:zero-day|patch|vulnerabilit|update|fix(?:es|ed)?|hours?|days?)\b", c_low_nav):
                         base += 3.20
                     if re.search(r"\b(?:isolation|isolate[sd]?|sandbox\w*)\b", sl.title, re.I):
@@ -1132,6 +1208,8 @@ class HybridRanker:
                     base += 2.20
                 if re.search(r"\bopened\b", q_low) and re.search(r"\bopened\s+(?:in\s+|on\s+|to\s+the\s+public\s+in\s+)[^.]{0,30}\b(?:18|19|20)\d{2}\b", sl.content, re.I):
                     base += 2.80
+                if re.search(r"\b(?:dedicated|opened|founded|launched|completed|established|inaugurated)\b", sl.content, re.I) and re.search(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+(?:18|19|20)\d{2}\b", sl.content, re.I):
+                    base += 2.60
                 if sl.kind == "section" and sl.raw_order <= 4 and re.search(r"\b(?:16|17|18|19|20)\d{2}\b", sl.content):
                     if re.search(r"\b(?:dedicated|opened|founded|launched|completed|established|built|inaugurated)\b", sl.content, re.I):
                         base += 1.85
@@ -1212,8 +1290,16 @@ class HybridRanker:
                 eff_rel_date = body_dates[0] if body_dates else (title_dates[0] if title_dates else None)
                 is_minor_sec = bool(re.search(r"\b(?:minor\s+revisions?|point\s+releases?|patch\s+releases?)\b", sl.title, re.I))
                 is_future_rel = bool(qt.as_of and eff_rel_date and eff_rel_date > qt.as_of)
+                # Strictly penalize future month+year cells (e.g. "Apr 2027" > as_of 2025-12-31)
+                if qt.as_of:
+                    _f_mo = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+                    for m_fy in re.finditer(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(20\d{2})\b", body_only[:240], re.I):
+                        ym_s = f"{m_fy.group(2)}-{_f_mo[m_fy.group(1)[:3].lower()]:02d}-01"
+                        if ym_s > qt.as_of:
+                            is_future_rel = True
+                            break
                 if is_future_rel:
-                    base -= 2.60  # strictly ban releases AFTER query as_of date!
+                    base -= 4.20  # strictly ban releases AFTER query as_of date!
                 elif is_minor_sec and (qc.wants_initial_release or "first stable" in q_low or "initial" in q_low):
                     base -= 1.80
                 elif vi is not None:

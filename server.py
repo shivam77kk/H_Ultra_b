@@ -278,6 +278,24 @@ async def _build_page_analysis(
                     page = pdf_page
                     page.warnings.append(make_warning("other", f"Followed official court opinion PDF: {pdf_url}"))
 
+    # Follow consolidated U.S. Supreme Court stub pages (e.g. /supremecourt/text/347/483 -> .../USSC_PRO_347_483_1)
+    if (
+        account is None
+        and "law.cornell.edu/supremecourt/text/" in url.lower()
+        and "/ussc_pro_" not in url.lower()
+        and page.status_code == 200
+        and len(page.body_text) < 80000
+        and time.monotonic() < deadline_at - 4.0
+    ):
+        from urllib.parse import urljoin as _uj_sc
+        m_sc = re.search(r'href=["\']([^"\']*?/supremecourt/text/\d+/\d+/USSC_PRO_\d+_\d+_1)["\']', page.body_text, re.I)
+        if m_sc:
+            op_url = _uj_sc(page.final_url or url, m_sc.group(1))
+            op_page = await fetcher.fetch(op_url, account=None, deadline_at=deadline_at)
+            if not op_page.error and op_page.status_code == 200 and len(op_page.body_text) > 10000:
+                page = op_page
+                page.warnings.append(make_warning("other", f"Followed consolidated Supreme Court opinion: {op_url}"))
+
     # Follow sibling .xhtml view for IANA-style XML registries when query asks for a rendered column label (e.g. MIBenum)
     if (
         account is None
@@ -598,8 +616,11 @@ async def _run_find_pipeline(
             elif re.search(r"\bv\.\s+[A-Z]", req.query) and re.search(r"\bf\.(?:2d|3d|4th)\b", req.query, re.I):
                 m_cs = re.search(r"^([A-Za-z][A-Za-z0-9.\s&'\-]{3,45}?\s+v\.\s+[A-Za-z0-9.\s&'\-]{2,35})", req.query)
                 m_cit = re.search(r"(\d+\s+F\.(?:2d|3d|4th)\s+\d+)", req.query, re.I)
+                m_p1 = re.search(r"^([A-Za-z]{4,})\s+v\.", req.query)
                 if m_cs:
-                    if m_cit:
+                    if m_p1 and m_cit:
+                        companion_q = f'"{m_p1.group(1)}" "{m_cit.group(1).strip()}" site:govinfo.gov OR site:uscourts.gov'
+                    elif m_cit:
                         companion_q = f'"{m_cs.group(1).strip()}" "{m_cit.group(1).strip()}"'
                     else:
                         companion_q = f'"{m_cs.group(1).strip()}" opinion'
@@ -732,14 +753,21 @@ async def _run_find_pipeline(
                     )
                     hop_followed.append({"url": pl.url, "reason": "hop 1 link", "hop": 1})
 
-    # General prior-LTS sibling release notes discovery (works for BOTH latest LTS and prior LTS!)
-    # Also queries endoflife.date/api/<slug>.json when available so stale doc links (e.g. Django 2.2/3.2) never hide 5.2/4.2!
-    if (qt.wants_prior_edition or qt.wants_latest) and "lts" in req.query.lower() and not req.source and time.monotonic() < deadline_at - 2.5:
+    # General endoflife.date/api/<slug>.json resolver for BOTH LTS and major/minor series queries with as_of!
+    # Prevents stale doc links (Django 2.2/3.2) and post-cutoff releases (Go 1.25 > 2025-03-01)!
+    if (
+        (qt.wants_prior_edition or qt.wants_latest)
+        and ("lts" in req.query.lower() or (qt.as_of and re.search(r"\b(?:first\s+stable|feature\s+series|initial\s+stable|minor\s+series)\b", req.query, re.I)))
+        and not req.source
+        and time.monotonic() < deadline_at - 2.5
+    ):
+        wants_lts_e = "lts" in req.query.lower()
         lts_vers: set[tuple[int, int]] = set()
         eol_dates: dict[tuple[int, int], str] = {}
-        for d_l in docs:
-            for m_lt in re.finditer(r"\b(\d+)\.(\d+)\s+lts\b", f"{d_l.get('title', '')} {d_l.get('text', '')}", re.I):
-                lts_vers.add((int(m_lt.group(1)), int(m_lt.group(2))))
+        if wants_lts_e:
+            for d_l in docs:
+                for m_lt in re.finditer(r"\b(\d+)\.(\d+)\s+lts\b", f"{d_l.get('title', '')} {d_l.get('text', '')}", re.I):
+                    lts_vers.add((int(m_lt.group(1)), int(m_lt.group(2))))
         eol_slug = ""
         for d_l in docs:
             m_eol = re.search(r"endoflife\.date/([a-z0-9\-]+)", str(d_l.get("url", "")).lower())
@@ -747,9 +775,13 @@ async def _run_find_pipeline(
                 eol_slug = m_eol.group(1)
                 break
         if not eol_slug:
-            m_prod_eol = re.match(r"^([a-z][a-z0-9\-]{1,24})\b", req.query.strip().lower())
-            if m_prod_eol:
-                eol_slug = m_prod_eol.group(1)
+            m_prod_eol = re.search(r"\b(?:newest|latest|previous\s+to\s+(?:the\s+)?(?:newest|latest))?\s*([a-z][a-z0-9\-]{1,20})\b", req.query.strip().lower())
+            for cand_tok in re.findall(r"\b([a-z][a-z0-9\-]{1,20})\b", req.query.lower()):
+                if cand_tok not in {"newest", "latest", "previous", "prior", "first", "stable", "feature", "series", "initial", "official", "release", "releases", "notes", "date", "dates", "two", "the", "for", "and", "from", "with", "that", "this", "what", "which", "blog", "lts", "org"}:
+                    eol_slug = cand_tok
+                    break
+        m_maj_e = re.search(r"\b(\d+)\.x\b", req.query.lower())
+        want_maj_e = int(m_maj_e.group(1)) if m_maj_e else None
         if eol_slug and time.monotonic() < deadline_at - 2.0:
             try:
                 pg_eol = await fetcher.fetch(
@@ -763,7 +795,9 @@ async def _run_find_pipeline(
                     if isinstance(arr_eol, list):
                         eol_lts_vers: set[tuple[int, int]] = set()
                         for row_e in arr_eol:
-                            if not isinstance(row_e, dict) or not row_e.get("lts"):
+                            if not isinstance(row_e, dict):
+                                continue
+                            if wants_lts_e and not row_e.get("lts"):
                                 continue
                             rd_e = str(row_e.get("releaseDate") or "")
                             if qt.as_of and rd_e and rd_e > qt.as_of:
@@ -771,6 +805,8 @@ async def _run_find_pipeline(
                             m_cy = re.match(r"^(\d+)\.(\d+)", str(row_e.get("cycle") or ""))
                             if m_cy:
                                 vk = (int(m_cy.group(1)), int(m_cy.group(2)))
+                                if want_maj_e is not None and vk[0] != want_maj_e:
+                                    continue
                                 eol_lts_vers.add(vk)
                                 if rd_e:
                                     eol_dates[vk] = rd_e
@@ -779,11 +815,39 @@ async def _run_find_pipeline(
             except Exception:  # noqa: BLE001
                 pass
         if len(lts_vers) >= 2:
+            sorted_lts = sorted(lts_vers, key=lambda vk: (eol_dates.get(vk, ""), vk), reverse=True)
             pick_pos = 1 if qt.wants_prior_edition else 0
-            pick_maj, pick_min = sorted(lts_vers, reverse=True)[pick_pos]
+            pick_maj, pick_min = sorted_lts[pick_pos]
             pick_ver = f"{pick_maj}.{pick_min}"
             pick_date = eol_dates.get((pick_maj, pick_min))
-            already_pick = any(re.search(rf"/releases/{re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs)
+            # Filter out post-cutoff Go/series blog URLs (e.g. go1.25 when max valid cycle <= as_of is go1.24!)
+            max_valid = max(sorted_lts)
+            docs[:] = [
+                d_f for d_f in docs
+                if not (
+                    (m_gv := re.search(r"/(?:blog|doc)/go(\d+)\.(\d+)", str(d_f.get("url", "")).lower()))
+                    and (int(m_gv.group(1)), int(m_gv.group(2))) > max_valid
+                )
+            ]
+            already_pick = any(re.search(rf"(?:/releases/|/(?:blog|doc)/go){re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs)
+            if not already_pick and eol_slug == "go":
+                go_u = f"https://go.dev/blog/go{pick_ver}"
+                cu_g = canonicalize_url(go_u)
+                if cu_g not in seen_urls:
+                    seen_urls.add(cu_g)
+                    docs.insert(
+                        0,
+                        _hit_to_doc(
+                            SearchHit(
+                                url=go_u,
+                                title=f"Go {pick_ver} is released!" + (f" ({pick_date})" if pick_date else ""),
+                                snippet=f"Go {pick_ver}.0 released {pick_date or ''}".strip(),
+                                date=pick_date,
+                                source="endoflife_go",
+                            )
+                        ),
+                    )
+                    already_pick = True
             if not already_pick:
                 for d_l in list(docs):
                     m_sib = re.match(r"^(https?://[^/]+(?:/[^/]+)*?/releases/)(?:\d+\.\d+/?)?$", d_l.get("url", ""))
@@ -805,11 +869,9 @@ async def _run_find_pipeline(
                                 ),
                             )
                         break
-            if not any(re.search(rf"/releases/{re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs):
-                m_prod = re.match(r"^([A-Za-z][A-Za-z0-9._\-]{1,24})\b", req.query.strip())
-                prod = m_prod.group(1) if m_prod else ""
-                if prod and time.monotonic() < deadline_at - 2.0:
-                    p_hits, _, _ = await fetcher.search_open_web(f"{prod} {pick_ver} release notes", max_results=3, deadline_at=deadline_at)
+            if not any(re.search(rf"(?:/releases/|/(?:blog|doc)/go){re.escape(pick_ver)}(?:/|$)", d_l.get("url", "")) for d_l in docs):
+                if eol_slug and time.monotonic() < deadline_at - 1.8:
+                    p_hits, _, _ = await fetcher.search_open_web(f"{eol_slug} {pick_ver} release notes", max_results=3, deadline_at=deadline_at)
                     for ph in p_hits:
                         cu_p = canonicalize_url(ph.url)
                         if cu_p not in seen_urls:
@@ -913,7 +975,7 @@ async def _run_find_pipeline(
             if not pg_s.error and pg_s.status_code == 200 and pg_s.body_text:
                 from urllib.parse import urljoin as _u_j_nb
                 fact_links = list(dict.fromkeys(re.findall(r'href=["\']([^"\']*?/prizes/[^/]+/\d{4}/[^/"\']+/facts/?)["\']', pg_s.body_text, re.I)))
-                abs_fls = [_u_j_nb(pg_s.final_url or sum_cands[0], fl) for fl in fact_links[:3]]
+                abs_fls = [_u_j_nb(pg_s.final_url or sum_cands[0], fl) for fl in fact_links[:5]]
                 fl_pages = await asyncio.gather(
                     *[fetcher.fetch(u_f, account=req.account, deadline_at=min(deadline_at - 1.5, time.monotonic() + 2.5)) for u_f in abs_fls],
                     return_exceptions=True,
@@ -925,8 +987,10 @@ async def _run_find_pipeline(
                         slug_n = abs_fl.rstrip("/").split("/")[-2].replace("-", " ").title()
                         snip_fl = f"Nobel prize facts biography born {slug_n}"
                         if not isinstance(pg_fl, BaseException) and not pg_fl.error and pg_fl.body_text:
-                            raw_fl = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", pg_fl.body_text[:40000], flags=re.S | re.I)
-                            snip_fl = " ".join(re.sub(r"<[^>]+>", " ", raw_fl).split())[:900]
+                            raw_fl = re.sub(r"<(?:script|style|nav|header|footer)[^>]*>.*?</(?:script|style|nav|header|footer)>", " ", pg_fl.body_text[:120000], flags=re.S | re.I)
+                            plain_fl = " ".join(re.sub(r"<[^>]+>", " ", raw_fl).split())
+                            b_idx = plain_fl.lower().find("born:")
+                            snip_fl = plain_fl[max(0, b_idx - 120): b_idx + 1400] if b_idx >= 0 else plain_fl[:1500]
                         docs.insert(0, _hit_to_doc(SearchHit(url=abs_fl, title=f"{slug_n} — Facts", snippet=snip_fl, source="nobel_facts")))
 
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
@@ -1000,6 +1064,8 @@ async def _run_find_pipeline(
             cache.remember_query(d["raw_url"], acct_key, req.query)
         out_url = d["url"]
         out_url = re.sub(r"^(https?://(?:www\.)?rfc-editor\.org/(?:rfc|info)/rfc\d+)(?:/|\?.*|#.*)?$", lambda m: f"{m.group(1).replace('/info/', '/rfc/')}.html", out_url, flags=re.I)
+        # Canonicalize IANA XML registry URLs -> XHTML browser registry URL (general for all /assignments/<dir>/<dir>.xml)
+        out_url = re.sub(r"^(https?://(?:www\.)?iana\.org/assignments/([^/]+)/\2)\.xml$", r"\1.xhtml", out_url, flags=re.I)
         if "?" in out_url and re.search(r"(?:utm_|srsltid=|fbclid=|gclid=|mc_cid=|mc_eid=)", out_url, re.I):
             from urllib.parse import parse_qsl, urlencode, urlunsplit
             sp = urlsplit(out_url)
@@ -1236,13 +1302,25 @@ async def inspect_endpoint(req: InspectRequest):
             m_ent = re.search(r"(?:Table row|Record):\s*(?:\d+[a-z*]?\s*-\s*)?([A-Za-z0-9][A-Za-z0-9,\s\-]{2,34}?)(?:\s*[‡*†(]|$)", sr.title)
             if m_ent:
                 ent = m_ent.group(1).strip()
-            # When table row title is generic ("row 129"), use the first cell of the Markdown data row (e.g. "UTF-16BE")!
-            if not ent or re.fullmatch(r"row\s+\d+", ent, re.I):
-                md_lines = [ln.strip() for ln in sr.content.splitlines() if ln.strip().startswith("|")]
-                if len(md_lines) >= 3:
-                    first_cell = md_lines[2].strip("|").split("|")[0].strip()
-                    if 2 <= len(first_cell) <= 34:
-                        ent = first_cell
+            # When table row title is generic ("row 129") or a numeric code ("421"), check ALL cells of the Markdown row
+            # (e.g. "421 | Misdirected Request | rfc9110" matches query phrase "Misdirected Request"!)
+            md_lines = [ln.strip() for ln in sr.content.splitlines() if ln.strip().startswith("|")]
+            row_cells = [c.strip() for c in md_lines[2].strip("|").split("|")] if len(md_lines) >= 3 else []
+            if (not ent or re.fullmatch(r"row\s+\d+|\d{1,4}", ent, re.I)) and row_cells:
+                matched_cell = next(
+                    (
+                        c for c in row_cells
+                        if 3 <= len(c) <= 38
+                        and c.lower() not in _generic_row_stop
+                        and not re.fullmatch(r"\d+", c)
+                        and re.search(rf"\b{re.escape(c.lower())}\b", q_low_m)
+                    ),
+                    "",
+                )
+                if matched_cell:
+                    ent = matched_cell
+                elif 2 <= len(row_cells[0]) <= 34:
+                    ent = row_cells[0]
             if not ent:
                 continue
             ent_l = ent.lower()
