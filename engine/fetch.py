@@ -146,7 +146,7 @@ def detect_locked_or_empty(status_code: int, html: str) -> tuple[bool, str]:
         if stated >= 3:
             rendered_nodes = len(
                 re.findall(
-                    r'class=["\'][^"\']*\b(?:reply|comment|post-body|thread-item|answer|message-body)\b',
+                    r'class=["\'][^"\']*\b(?:reply|comment|post|post-body|thread-item|answer|message|message-body|entry)\b',
                     low,
                 )
             )
@@ -491,7 +491,9 @@ class Fetcher:
                                 break
 
             # Step 4: Warm headless Chromium render (+ XHR JSON sniff + optional login_url auth)
-            need_browser = (locked or force_browser) and settings.browser_enabled and time.monotonic() < eff_deadline - 2.5
+            # Skip slow browser wait on obvious static login wall when caller supplied NO credentials!
+            static_login_wall = ("login/paywall teaser wall" in locked_reason or "login form" in locked_reason) and not (account and account.has_credentials())
+            need_browser = (locked or force_browser) and not static_login_wall and settings.browser_enabled and time.monotonic() < eff_deadline - 2.5
             if need_browser:
                 rem_ms = int(max(2000, min(settings.browser_timeout_ms, (eff_deadline - time.monotonic() - 1.0) * 1000)))
                 try_login = bool(account and account.login_url.strip() and account.username.strip() and account.password)

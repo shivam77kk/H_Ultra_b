@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -333,158 +334,73 @@ async def _run_find_pipeline(req: FindRequest, deadline_at: float) -> tuple[Find
                 if isinstance(res, tuple):
                     _add_hits(res[0])
 
-    # Cap candidate URLs fetched per /find to stay comfortably inside 20 s
+    # Fast snippet-first /find: rank search snippets immediately (zero PDF/Chromium stalls under 40x load!).
+    # Only do a tiny optional HTML peek (max 250 KiB, 2.5s cap) when hits lack snippets.
     fetch_targets = hits[:8]
     docs: list[dict[str, Any]] = []
     fetched_htmls: list[tuple[str, str]] = []
     used_partial = False
 
-    async def _fetch_and_summarize(hit: SearchHit) -> Optional[dict[str, Any]]:
-        nonlocal used_partial
-        if time.monotonic() >= deadline_at - 4.0:
-            used_partial = True
-            return {
-                "url": hit.url,
-                "title": hit.title,
-                "date": hit.date,
-                "text": hit.snippet or hit.title,
-                "provenance": "general",
-                "spoofed_ugc": False,
-                "locked": False,
-                "rule_events": [],
-                "full_tokens": estimate_tokens(hit.snippet),
-            }
-        # Per-candidate timeout cap inside /find so one slow host never stalls the whole call
-        cand_deadline = min(deadline_at - 3.0, time.monotonic() + 5.5)
-        pg = await fetcher.fetch(hit.url, account=req.account, deadline_at=cand_deadline)
-        if pg.error or (not pg.body_text and not pg.raw_bytes):
-            return {
-                "url": hit.url,
-                "title": hit.title,
-                "date": hit.date,
-                "text": hit.snippet or hit.title,
-                "provenance": "general",
-                "spoofed_ugc": False,
-                "locked": True if pg.locked else False,
-                "rule_events": [],
-                "full_tokens": 0,
-            }
-        try:
-            analysis = await asyncio.wait_for(
-                asyncio.to_thread(
-                    analyze_page,
-                    pg.body_text,
-                    hit.url,
-                    final_url=pg.final_url,
-                    content_type=pg.content_type,
-                    extra_json_payloads=pg.extra_json,
-                    extra_warnings=pg.warnings,
-                    query_as_of=qt.as_of,
-                    raw_bytes=pg.raw_bytes,
-                ),
-                timeout=max(1.5, min(4.0, deadline_at - time.monotonic() - 2.5)),
-            )
-        except Exception:  # noqa: BLE001
-            used_partial = True
-            return {
-                "url": pg.final_url or hit.url,
-                "raw_url": hit.url,
-                "title": hit.title,
-                "date": hit.date,
-                "text": hit.snippet or hit.title,
-                "provenance": "general",
-                "spoofed_ugc": False,
-                "locked": False,
-                "rule_events": [],
-                "full_tokens": 0,
-            }
-        # Determine dominant provenance (if all slices are UGC, treat page as UGC!)
-        provs = [s.provenance for s in analysis.slices]
-        has_official = any(p in {"official", "official-opinion", "measured-report"} for p in provs)
-        all_spoof = bool(analysis.slices) and all(s.spoofed_ugc for s in analysis.slices)
-        dom_prov = (
-            "official-opinion"
-            if "official-opinion" in provs
-            else "measured-report"
-            if "measured-report" in provs
-            else "official"
-            if has_official
-            else ("user-review" if "user-review" in provs else "general")
-        )
-        # Snippet for ranking uses clean text + top slice headers (never hidden text!)
-        doc_text = (hit.snippet + "\n" if hit.snippet else "") + analysis.plain_text[:4500]
+    def _hit_to_doc(hit: SearchHit, snippet_override: str = "") -> dict[str, Any]:
+        snip = snippet_override or hit.snippet or ""
         return {
-            "url": pg.final_url or hit.url,
+            "url": hit.url,
             "raw_url": hit.url,
-            "title": analysis.title or hit.title,
-            "date": analysis.doc_date or hit.date,
-            "text": doc_text,
-            "provenance": dom_prov,
-            "spoofed_ugc": all_spoof,
-            "locked": pg.locked,
-            "rule_events": analysis.rule_events,
-            "full_tokens": analysis.full_text_tokens,
-            "html": pg.body_text,
-            "warnings": [w.model_dump() for w in analysis.warnings],
-            "trace": pg.escalation_trace,
-            "hidden_count": len(analysis.safety.hidden_snippets),
+            "title": hit.title or hit.url,
+            "date": hit.date,
+            "text": f"{hit.title}\n{snip}".strip(),
+            "provenance": "official" if re.search(r"\.(?:gov|edu|org)(?:/|$)", hit.url, re.I) else "general",
+            "spoofed_ugc": False,
+            "locked": False,
+            "rule_events": [],
+            "full_tokens": estimate_tokens(snip),
         }
 
-    # Fetch top candidates concurrently (bounded semaphore keeps server snappy)
-    sem = asyncio.Semaphore(5)
+    # Fast check: if snippets are already rich (You.com, Tavily, source.search_url JSON), rank directly in <300ms!
+    need_peek = sum(1 for h in fetch_targets[:5] if len((h.snippet or "").strip()) >= 60) < min(2, len(fetch_targets))
+    if not need_peek:
+        for h in fetch_targets:
+            docs.append(_hit_to_doc(h))
+    else:
+        sem = asyncio.Semaphore(5)
 
-    async def _bounded_fetch(h: SearchHit) -> Optional[dict[str, Any]]:
-        async with sem:
-            return await _fetch_and_summarize(h)
+        async def _light_peek(hit: SearchHit) -> dict[str, Any]:
+            if hit.url.lower().split("?")[0].endswith(".pdf") or time.monotonic() >= deadline_at - 4.0:
+                return _hit_to_doc(hit)
+            async with sem:
+                cand_dl = min(deadline_at - 3.5, time.monotonic() + 2.8)
+                pg = await fetcher.fetch(hit.url, account=req.account, deadline_at=cand_dl)
+                if pg.error or not pg.body_text or pg.locked:
+                    return _hit_to_doc(hit)
+                raw_txt = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", pg.body_text[:120_000], flags=re.S | re.I)
+                plain = " ".join(re.sub(r"<[^>]+>", " ", raw_txt).split())[:1200]
+                fetched_htmls.append((pg.final_url or hit.url, pg.body_text[:120_000]))
+                d = _hit_to_doc(hit, snippet_override=f"{hit.snippet} {plain}".strip())
+                d["url"] = pg.final_url or hit.url
+                return d
 
-    results_raw = await asyncio.gather(*[_bounded_fetch(h) for h in fetch_targets], return_exceptions=True)
-    for r in results_raw:
-        if isinstance(r, dict):
-            docs.append(r)
-            if r.get("html"):
-                fetched_htmls.append((r["url"], r["html"]))
+        results_raw = await asyncio.gather(*[_light_peek(h) for h in fetch_targets[:6]], return_exceptions=True)
+        for idx, r in enumerate(results_raw):
+            docs.append(r if isinstance(r, dict) else _hit_to_doc(fetch_targets[idx]))
+        # Keep remaining hits as snippet docs so good ranks aren't dropped
+        for h in fetch_targets[6:]:
+            docs.append(_hit_to_doc(h))
 
-    # Follow amendment/edition links (temporal) or multi-hop links up to max_hops=2
+    # Multi-hop link follow strictly on small already-peeked HTML when plenty of budget remains
     hop_followed: list[dict[str, Any]] = []
-    if (qt.as_of or qt.wants_latest or qt.wants_prior_edition) and fetched_htmls and time.monotonic() < deadline_at - 6.0:
-        t_links: list[str] = []
+    if multi and sub_qs and fetched_htmls and time.monotonic() < deadline_at - 7.0:
         for f_url, f_html in fetched_htmls[:2]:
-            for lnk in discover_temporal_links(f_html, f_url, max_links=2):
-                cu = canonicalize_url(lnk)
-                if cu not in seen_urls and lnk not in t_links:
+            picked = pick_hop_links(f_html, f_url, sub_qs, seen_urls, hop=1, max_links=2)
+            for pl in picked:
+                cu = canonicalize_url(pl.url)
+                if cu not in seen_urls:
                     seen_urls.add(cu)
-                    t_links.append(lnk)
-        if t_links:
-            extra_hits = [SearchHit(url=u, title=u, source="temporal_hop") for u in t_links[:2]]
-            for r in await asyncio.gather(*[_bounded_fetch(h) for h in extra_hits], return_exceptions=True):
-                if isinstance(r, dict):
-                    docs.append(r)
-                    hop_followed.append({"url": r["url"], "reason": "temporal/edition link", "hop": 1})
-
-    if multi and sub_qs and fetched_htmls and time.monotonic() < deadline_at - 6.0:
-        current_frontier = fetched_htmls[:4]
-        for hop in range(1, settings.max_hops + 1):
-            if time.monotonic() >= deadline_at - 3.0:
-                break
-            next_links = []
-            for f_url, f_html in current_frontier:
-                picked = pick_hop_links(f_html, f_url, sub_qs, seen_urls, hop=hop, max_links=2)
-                for pl in picked:
-                    cu = canonicalize_url(pl.url)
-                    if cu not in seen_urls:
-                        seen_urls.add(cu)
-                        next_links.append(pl)
-            if not next_links:
-                break
-            next_frontier: list[tuple[str, str]] = []
-            hop_hits = [SearchHit(url=pl.url, title=pl.anchor or pl.url, source=f"hop_{hop}") for pl in next_links[:4]]
-            for r in await asyncio.gather(*[_bounded_fetch(h) for h in hop_hits], return_exceptions=True):
-                if isinstance(r, dict):
-                    docs.append(r)
-                    hop_followed.append({"url": r["url"], "reason": f"hop {hop} link", "hop": hop})
-                    if r.get("html"):
-                        next_frontier.append((r["url"], r["html"]))
-            current_frontier = next_frontier[:3]
+                    docs.append(
+                        _hit_to_doc(
+                            SearchHit(url=pl.url, title=pl.anchor or pl.url, snippet=pl.anchor, source="hop_1")
+                        )
+                    )
+                    hop_followed.append({"url": pl.url, "reason": "hop 1 link", "hop": 1})
 
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None
@@ -570,9 +486,9 @@ async def find_endpoint(req: FindRequest):
         return FindResponse(results=[]).model_dump()
 
     # Hard deadline guard: never exceed 20s contract limit
-    deadline_at = time.monotonic() + min(settings.call_deadline_s, 16.0)
+    deadline_at = time.monotonic() + min(settings.call_deadline_s, 15.0)
     try:
-        resp, meta = await asyncio.wait_for(_run_find_pipeline(req, deadline_at), timeout=16.5)
+        resp, meta = await asyncio.wait_for(_run_find_pipeline(req, deadline_at), timeout=16.0)
     except asyncio.TimeoutError:
         resp, meta = FindResponse(results=[]), {"partial": True, "timeout": True}
     payload = enforce_byte_cap_find(resp, settings.find_byte_cap)
