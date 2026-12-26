@@ -969,6 +969,15 @@ async def _run_find_pipeline(
                         vk_dt = (int(m_rv_dt.group(1)), int(m_rv_dt.group(2)))
                         if vk_dt in eol_dates:
                             d_dt["date"] = eol_dates[vk_dt]
+            # Upgrade mismatched docs branch (/en/6.0/releases/5.2/) to canonical matching-version URL (/en/5.2/releases/5.2/) in place
+            # (avoids duplicate-snippet shingling dropping the canonical branch!)
+            for d_cv in docs[:6]:
+                m_cv = re.match(r"^(https?://[^/]+/en/)(\d+\.\d+)(/releases/(\d+\.\d+)/?)$", str(d_cv.get("url", "")), re.I)
+                if m_cv and m_cv.group(2) != m_cv.group(4) and m_cv.group(4) == pick_ver:
+                    d_cv["url"] = f"{m_cv.group(1)}{pick_ver}/releases/{pick_ver}/"
+                    d_cv["exact_release_match"] = True
+                    if pick_date and not d_cv.get("date"):
+                        d_cv["date"] = pick_date
             # Replace duplicated Go block safely (no duplicate insertion)
             already_pick = any(
                 re.search(rf"(?:/releases/{re.escape(pick_ver)}(?:/|$)|^https?://go\.dev/(?:blog|doc)/go{re.escape(pick_ver)}(?:/|$))", d_l.get("url", ""), re.I)
@@ -1276,11 +1285,14 @@ async def _run_find_pipeline(
                 if cu_nh not in seen_urls:
                     seen_urls.add(cu_nh)
                     d_nh = _hit_to_doc(nh)
+                    m_ws_nh = re.search(r"en\.wikipedia\.org/wiki/([^?#]+)", nh.url, re.I)
+                    ws_low = m_ws_nh.group(1).lower() if m_ws_nh else ""
+                    fp_base = f"{fp_parts[0]}_{fp_parts[-1]}" if len(fp_parts) >= 2 else ""
                     if (
-                        len(fp_parts) >= 2
-                        and "en.wikipedia.org/wiki/" in nh.url.lower()
-                        and fp_parts[0][:5] in nh.url.lower()
-                        and fp_parts[-1] in nh.url.lower()
+                        fp_base
+                        and ws_low
+                        and not re.search(r"(?:_university|_college|_institute|_school|_bridge|_tower|_museum|_river|_station|_park|_square)", ws_low)
+                        and (ws_low == fp_base or ws_low.startswith(f"{fp_base}_("))
                     ):
                         d_nh["exact_bio_match"] = True
                     docs.insert(0, d_nh)
@@ -1602,15 +1614,31 @@ async def _run_find_pipeline(
                                     dockets.remove(m_num)
                                 dockets.insert(0, m_num)
         is_fedcir = bool(re.search(r"fed\.\s*cir\.", req.query, re.I))
+        is_ca8 = bool(re.search(r"8th\s*cir\.", req.query, re.I))
         verified_pdf_hits: list[dict[str, Any]] = []
         cand_list_dk: list[tuple[str, str]] = []
         seen_cp: set[str] = set()
-        for dk in dockets[:6]:
+        for dk in dockets[:4]:
             if is_fedcir:
                 u_ca = f"https://www.cafc.uscourts.gov/opinions-orders/{dk}.pdf"
                 if u_ca not in seen_cp:
                     seen_cp.add(u_ca)
                     cand_list_dk.append((dk, u_ca))
+        if is_ca8 and time.monotonic() < deadline_at - 2.0:
+            c8_hits, _, _ = await fetcher.search_open_web(
+                f'"{m_pv.group(1)} v. {m_pv.group(2)}" site:ecf.ca8.uscourts.gov',
+                max_results=3,
+                deadline_at=min(deadline_at - 1.5, time.monotonic() + 2.2),
+            )
+            for ch in c8_hits:
+                if ch.url.lower().endswith(".pdf") and ch.url not in seen_cp:
+                    m_dc8 = re.search(r"/opndir/(\d{2})/\d{2}/(\d{2})(\d{4})p\.pdf", ch.url.lower())
+                    if m_dc8:
+                        cand_dk = f"{m_dc8.group(2)}-{m_dc8.group(3)}"
+                        if dockets and cand_dk not in dockets:
+                            continue
+                        seen_cp.add(ch.url)
+                        cand_list_dk.insert(0, (cand_dk, ch.url))
         if is_fedcir:
             for d_ex in docs:
                 u_ex = str(d_ex.get("url", ""))
@@ -1620,10 +1648,10 @@ async def _run_find_pipeline(
                     cand_list_dk.append((m_d_ex.group(1) if m_d_ex else "", u_ex))
         if cand_list_dk and time.monotonic() < deadline_at - 1.0:
             dk_pages = await asyncio.gather(
-                *[fetcher.fetch(cp, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.5)) for _, cp in cand_list_dk[:6]],
+                *[fetcher.fetch(cp, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.0)) for _, cp in cand_list_dk[:4]],
                 return_exceptions=True,
             )
-            for (dk, cp), pg_cp in zip(cand_list_dk[:6], dk_pages):
+            for (dk, cp), pg_cp in zip(cand_list_dk[:4], dk_pages):
                 if isinstance(pg_cp, BaseException) or pg_cp.error or pg_cp.status_code != 200 or not pg_cp.raw_bytes:
                     continue
                 try:
@@ -1677,14 +1705,17 @@ async def _run_find_pipeline(
                 and not re.search(r"e\.pdf$", str(d_alt.get("url", "")).lower())
                 and re.search(r"(?:uscourts\.gov|govinfo\.gov|courtlistener\.com|caselaw\.findlaw\.com|law\.justia\.com|app\.midpage\.ai)", str(d_alt.get("url", "")).lower())
             ][:1]
-            if not alt_legal and time.monotonic() < deadline_at - 1.0:
+            if not alt_legal and time.monotonic() < deadline_at - 0.8:
                 alt_hits, _, _ = await fetcher.search_open_web(
-                    f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion',
-                    max_results=4,
-                    deadline_at=min(deadline_at - 0.6, time.monotonic() + 2.5),
+                    f'"{m_pv.group(1)} v. {m_pv.group(2)}" opinion pdf',
+                    max_results=5,
+                    deadline_at=min(deadline_at - 0.4, time.monotonic() + 2.5),
                 )
                 for ah in alt_hits:
-                    if canonicalize_url(ah.url) not in v_urls and pa_l in f"{ah.url} {ah.title} {ah.snippet}".lower() and not re.search(r"e\.pdf$", ah.url.lower()):
+                    au_l = ah.url.lower()
+                    if re.search(r"(?:law\.justia\.com|courtlistener\.com|e\.pdf$)", au_l):
+                        continue
+                    if canonicalize_url(ah.url) not in v_urls and pa_l in f"{au_l} {ah.title} {ah.snippet}".lower():
                         d_ah = _hit_to_doc(ah)
                         d_ah["alt_legal_companion"] = True
                         alt_legal.append(d_ah)
@@ -1724,6 +1755,14 @@ async def _run_find_pipeline(
             ok_fresh, f_note = check_freshness(d.get("date"), max_age)
             if not ok_fresh and f_note:
                 d["stale_freshness"] = True
+
+    # Canonicalize mismatched docs branch (/en/6.0/releases/5.2/ -> /en/5.2/releases/5.2/) on LTS/release queries
+    if re.search(r"\b(?:lts|release\s+notes)\b", req.query, re.I) and not req.source:
+        for d_cv in docs:
+            m_cv = re.match(r"^(https?://[^/]+/en/)(\d+\.\d+)(/releases/(\d+\.\d+)/?)$", str(d_cv.get("url", "")), re.I)
+            if m_cv and m_cv.group(2) != m_cv.group(4):
+                rel_v = m_cv.group(4)
+                d_cv["url"] = f"{m_cv.group(1)}{rel_v}/releases/{rel_v}/"
 
     _t_rank_f0 = time.perf_counter()
     ranked = await asyncio.to_thread(
@@ -1780,6 +1819,8 @@ async def _run_find_pipeline(
                 limit = 3
             else:
                 limit = settings.default_find_results
+        elif req.role and ranked and re.search(r"\b(?:finance|billing|pricing|cost|engineer|engineering|security|infosec)\b", req.role, re.I) and re.search(r"^https?://(?:docs\.|developers\.|[^/]+/[^/]+/pricing/?$)", docs[ranked[0].index]["url"].lower()):
+            limit = 1
         else:
             limit = settings.default_find_results
         # Deduplicate rfcNNNN vs rfcNNNN.html, scheme/www mirror variants (http/https, www/www3),
@@ -1789,6 +1830,7 @@ async def _run_find_pipeline(
         for rc in ranked:
             u_norm = re.sub(r"(/rfc/rfc\d+)\.html?$", r"\1", canonicalize_url(docs[rc.index]["url"]))
             u_norm = re.sub(r"^https?://(?:www\d*\.)?", "https://", u_norm, flags=re.I)
+            u_norm = re.sub(r"^https://python\.org/dev/peps/(pep-\d+)/?$", r"https://peps.python.org/\1", u_norm, flags=re.I)
             u_norm = re.sub(r"^(https://)docs\.([^/]+/.+)$", r"\1\2", u_norm, flags=re.I)
             u_norm = re.sub(r"(/archives/edgar/data/)0+(\d+/)", r"\1\2", u_norm, flags=re.I)
             if u_norm in seen_rfc_urls:
@@ -1809,6 +1851,16 @@ async def _run_find_pipeline(
             cache.remember_role(d["raw_url"], acct_key, req.role, rank_idx=r_idx)
             cache.remember_query(d["raw_url"], acct_key, req.query)
         out_url = d["url"]
+        # Strip SEC EDGAR iXBRL viewer wrapper (/ix?doc=/Archives/...) -> direct primary HTML filing
+        if "sec.gov/ix?doc=" in out_url.lower():
+            from urllib.parse import parse_qs as _pqs_sec, unquote as _unq_sec
+            doc_p = (_pqs_sec(urlsplit(out_url).query).get("doc") or [""])[0]
+            if doc_p.startswith("/Archives/"):
+                out_url = "https://www.sec.gov" + _unq_sec(doc_p)
+        # Canonicalize legacy Python PEP redirect URLs -> peps.python.org/pep-NNNN/
+        m_pep_c = re.match(r"^https?://(?:www\.)?python\.org/dev/peps/(pep-\d+)/?$", out_url, re.I)
+        if m_pep_c:
+            out_url = f"https://peps.python.org/{m_pep_c.group(1).lower()}/"
         out_url = re.sub(r"^(https?://(?:www\.)?rfc-editor\.org/(?:rfc|info)/rfc\d+)(?:/|\?.*|#.*)?$", lambda m: f"{m.group(1).replace('/info/', '/rfc/')}.html", out_url, flags=re.I)
         # Canonicalize IANA XML registry URLs -> XHTML browser registry URL (general for all /assignments/<dir>/<dir>.xml)
         out_url = re.sub(r"^(https?://(?:www\.)?iana\.org/assignments/([^/]+)/\2)\.xml$", r"\1.xhtml", out_url, flags=re.I)

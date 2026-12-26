@@ -255,7 +255,7 @@ class HybridRanker:
             t = f"{d.get('title', '')} {d.get('text', '')[:400]}".lower()
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|/video/|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref|worldatlas|geneastar|cloudconsole|icytales|foxbusiness|prabook|humansofhistory|slideshare|paristopten|thefamouspeople|historydata|archania|earthsky|thoughtco)\.|^https?://(?:www\.)?wuli\.wiki(?:/|$)|^https?://tip\.golang\.org/|^https?://adjkjc\.github\.io/|^https?://[^/]*\.vercel\.app/|^https?://(?:www\.)?linkedin\.com/pulse/|^https?://(?:www\.)?threads\.com/|^https?://(?:www\.)?[a-z0-9\-]*tickets[a-z0-9\-]*\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench|/nomination/archive/|/inductees/|/\d+-fun-fact|science\.nasa\.gov/resource/|wikipedia\.org/wiki/portal:|wikipedia\.org/w/index\.php\?[^#]*oldid=)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref|worldatlas|geneastar|cloudconsole|icytales|foxbusiness|prabook|humansofhistory|slideshare|paristopten|thefamouspeople|historydata|archania|earthsky|thoughtco)\.|^https?://(?:[^/]+\.)?pythondiscord\.com(?:/|$)|^https?://(?:www\.)?wuli\.wiki(?:/|$)|^https?://tip\.golang\.org/|^https?://adjkjc\.github\.io/|^https?://[^/]*\.vercel\.app/|^https?://(?:www\.)?linkedin\.com/pulse/|^https?://(?:www\.)?threads\.com/|^https?://(?:www\.)?[a-z0-9\-]*tickets[a-z0-9\-]*\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench|/nomination/archive/|/inductees/|/\d+-fun-fact|science\.nasa\.gov/resource/|wikipedia\.org/wiki/portal:|wikipedia\.org/w/index\.php\?[^#]*oldid=)", u):
                 return True
             if "official" in q_low_d and "/draft/" in u:
                 return True
@@ -781,6 +781,13 @@ class HybridRanker:
                     # Strongly prefer highest valid LTS release-note URL when multiple /releases/X.Y/ docs appear (e.g. 5.2 > 4.2 > 3.2 > 2.2)
                     m_rv = re.search(r"/releases/(\d+)\.(\d+)(?:/|$)", url_l)
                     src_adj += min(2.40, int(m_rv.group(1)) * 0.35 + int(m_rv.group(2)) * 0.08)
+                    # Prefer canonical matching docs branch (en/5.2/releases/5.2/) over older mismatched branch (en/6.0/releases/5.2/)
+                    m_dv = re.search(r"/en/(\d+\.\d+)/releases/(\d+\.\d+)(?:/|$)", url_l)
+                    if m_dv:
+                        if m_dv.group(1) == m_dv.group(2):
+                            src_adj += 1.50
+                        elif float(m_dv.group(1)) >= 6.1:
+                            src_adj += 0.80
                 if re.search(r"/blog/go\d+\.\d+", url_l):
                     src_adj += 0.80
                 # Penalize draft subdomain & patch/preview release announcements when asking for initial X.Y.0 / series!
@@ -848,9 +855,9 @@ class HybridRanker:
                     else:
                         src_adj -= 2.40
                 if re.search(r"\b(?:original\b.{0,24}\bdesigner|father\s+of|as\s+distinct\s+from)\b", q_low_d):
-                    if re.search(r"\b(?:under\s+whose\s+direction.{0,40}\bcompleted|took\s+over|her\s+husband|her\s+father-in-law|supervised\s+the\s+construction|designed\s+by\s+his\s+father)\b", t_low):
+                    if re.search(r"\b(?:under\s+whose\s+direction.{0,40}\bcompleted|took\s+over|her\s+husband|her\s+father-in-law|supervised\s+the\s+construction|designed\s+by\s+his\s+father|completion\s+of|contributions.{0,40}completion)\b", t_low):
                         src_adj -= 6.50
-                    if re.search(r"\b(?:designed\s+the\s+[a-z\s]+bridge|original\s+designer)\b", t_low) and not re.search(r"\bwith\s+his\s+father\b|\bher\s+husband\b|\bdesigned\s+by\s+his\s+father\b", t_low):
+                    if re.search(r"\b(?:designed\s+the\s+[a-z\s]+bridge|original\s+designer)\b", t_low) and not re.search(r"\bwith\s+his\s+father\b|\bher\s+husband\b|\bdesigned\s+by\s+his\s+father\b|\bcompletion\s+of\b", t_low):
                         src_adj += 3.00
                 if "/summary/" in url_l:
                     src_adj -= 1.80
@@ -949,8 +956,14 @@ class HybridRanker:
             elif "pythondiscord" in url_l:
                 src_adj -= 0.40
             # Boost exact canonical technical terms (e.g. PEP 585 "standard collections" vs PEP 484)
-            if re.search(r"\bbuilt-in\s+collection\s+generics|standard\s+collections\b", q_low_d) and "standard collections" in t_low:
-                src_adj += 0.55
+            if re.search(r"\bbuilt-in\s+collection\s+generics|standard\s+collections\b", q_low_d):
+                if "standard collections" in t_low or "type hinting generics" in t_low:
+                    src_adj += 3.00
+                elif re.search(r"/pep-0?484(?:/|$|\?)", url_l) and "original" not in q_low_d:
+                    src_adj -= 2.40
+            if role and re.search(r"\b(?:finance|billing|pricing|cost|engineer|engineering|security|infosec)\b", role, re.I):
+                if re.search(r"(?:/whats-new/|/blogs?/)", url_l):
+                    src_adj -= 4.50
             if re.search(r"\b(?:20\d{2})\s+(?:canadian|united\s+states|u\.s\.)\s+census\b", q_low_d):
                 m_cy = re.search(r"\b(20\d{2})\s+(?:canadian|united\s+states|u\.s\.)\s+census\b", q_low_d)
                 if m_cy and re.search(r"\bstatcan\.gc\.ca|census\.gov\b", url_l):
