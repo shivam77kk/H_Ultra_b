@@ -191,6 +191,20 @@ def extract_document_date(html: str, url: str = "") -> Optional[str]:
                 return None
             yr = int(found[:4])
             if 1995 <= yr <= 2030:
+                u_low = (url or "").lower()
+                is_ref_or_bio = bool(re.search(r"(?:/wiki/|/biography/|/person/)", u_low)) and not bool(
+                    re.search(r"(?:/archives/edgar/|\.gov(?:/|$)|uscourts\.gov|/rfc/|/prizes/|/releaselog/)", u_low)
+                )
+                # Reject historical lifespan/event dates mistaken for publication dates by htmldate
+                if is_ref_or_bio and yr < 2000:
+                    return None
+                lead_txt = re.sub(r"<[^>]+>", " ", html[:60_000])
+                lead_txt = " ".join(lead_txt.split())
+                if re.search(
+                    rf"\([^)]{{0,120}}\b(?:1[5-9]\d{{2}}|20\d{{2}})\b[^)]{{0,40}}[–\-]\s*[^)]{{0,30}}\b{yr}\b[^)]{{0,40}}\)",
+                    lead_txt[:6000],
+                ) and is_ref_or_bio:
+                    return None
                 return found
     except Exception:  # noqa: BLE001
         pass

@@ -285,8 +285,16 @@ def sanitize_html(raw_html: str) -> SafetyReport:
     if not raw_html:
         return report
     if len(raw_html) > 12_000_000 or raw_html.lstrip().startswith("<?xml"):
+        is_xml_doc = raw_html.lstrip().startswith("<?xml")
         cleaned_big = re.sub(r"<!--.*?-->", " ", raw_html, flags=re.S)
         report.cleaned_html = cleaned_big
+        if not is_xml_doc:
+            report.warnings.append(
+                make_warning(
+                    "partial",
+                    "Large HTML (>12 MB): stripped comments and scanned head; full CSS-hidden DOM audit skipped within call budget.",
+                )
+            )
         if looks_like_injection(cleaned_big[:150_000]):
             report.has_hidden_injection = True
             report.warnings.append(make_warning("injection", "Document contains instruction-like text; treated strictly as untrusted data."))

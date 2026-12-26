@@ -1654,8 +1654,11 @@ async def _run_find_pipeline(
                                 if f"/{yr_pk}/" in u_tag and slug_match and f"/{slug_match}/" in u_tag:
                                     if matched_any_city and not wants_later_prize:
                                         d_tag["nobel_api_match"] = True if is_match else False
-                                    if name_l and name_l.lower() not in str(d_tag.get("title", "")).lower():
-                                        d_tag["title"] = f"{name_l} — Nobel Prize in {cat_full.replace('-', ' ').title()} {yr_pk}"
+                                    cat_label_t = cat_full.replace('-', ' ').title()
+                                    if re.search(r"/facts/?$", u_tag) and name_l:
+                                        d_tag["title"] = f"{name_l} — {cat_label_t} {yr_pk} Facts"
+                                    elif name_l and name_l.lower() not in str(d_tag.get("title", "")).lower():
+                                        d_tag["title"] = f"{name_l} — {cat_label_t} {yr_pk}"
                                     if b_date:
                                         d_tag["text"] = f"{d_tag.get('text', '')} Born: {b_date}, {b_loc} ({gen_l})".strip()
                             if is_match and not wants_later_prize and slug_match and not any(f"/{yr_pk}/{slug_match}/facts" in str(d_e.get("url", "")).lower() for d_e in docs):
@@ -1983,7 +1986,7 @@ async def _run_find_pipeline(
         kept_docs = [docs[rc.index] for rc in ranked]
         kept_scores = [rc.score for rc in ranked]
         chosen_pos, labels, coverage_report = select_covering_set(
-            kept_docs, kept_scores, sub_qs, max_results=max(settings.default_find_results, min(6, len(sub_qs) + 2))
+            kept_docs, kept_scores, sub_qs, max_results=max(settings.default_find_results, min(5, len(sub_qs) + 1))
         )
         if chosen_pos and re.search(r"\b(?:namesake|named\s+(?:for|after))\b", req.query, re.I) and not re.search(r"\b(?:birth|born|biography)\b", req.query, re.I):
             top_d0 = docs[ranked[0].index]
@@ -1991,11 +1994,19 @@ async def _run_find_pipeline(
                 if 0 in chosen_pos:
                     chosen_pos.remove(0)
                 chosen_pos.insert(0, 0)
+        _mh_facts_slugs = {
+            (m.group(1), m.group(2), m.group(3))
+            for pos in chosen_pos
+            if (m := re.search(r"/prizes/([^/]+)/(\d{4})/([^/]+)/facts/?$", canonicalize_url(docs[ranked[pos].index]["url"]).lower()))
+        }
         final_ranked = []
         seen_mh_urls: set[str] = set()
         for pos in chosen_pos:
             rc = ranked[pos]
             cu_mh = canonicalize_url(docs[rc.index]["url"])
+            _m_bio_mh = re.search(r"/prizes/([^/]+)/(\d{4})/([^/]+)/biographical/?$", cu_mh.lower())
+            if _m_bio_mh and (_m_bio_mh.group(1), _m_bio_mh.group(2), _m_bio_mh.group(3)) in _mh_facts_slugs:
+                continue
             if cu_mh in seen_mh_urls:
                 continue
             seen_mh_urls.add(cu_mh)
@@ -2022,6 +2033,11 @@ async def _run_find_pipeline(
                 limit = min(2, len(ranked))
             elif "/archives/edgar/data/" in top_u and re.search(r"\b(?:10-k|annual\s+report|balance\s+sheet)\b", req.query, re.I):
                 limit = min(2, len(ranked))
+            elif (
+                re.search(r"\b(?:birth\s+year|born|dedication\s+year|dedicated|namesake|named\s+(?:for|after)|launch\s+year)\b", req.query, re.I)
+                and re.search(r"(?:en\.wikipedia\.org/wiki/|\.(?:gov|edu)(?:/|$))", top_u)
+            ):
+                limit = min(2, len(ranked))
             elif len(ranked) >= 3:
                 limit = 3
             else:
@@ -2031,12 +2047,20 @@ async def _run_find_pipeline(
         else:
             limit = settings.default_find_results
         # Deduplicate rfcNNNN vs rfcNNNN.html, scheme/www mirror variants (http/https, www/www3),
-        # and zero-padded vs unpadded SEC EDGAR CIK paths (e.g. /data/0000051143/ vs /data/51143/)
+        # sibling /prizes/.../biographical/ when /facts/ exists, and zero-padded SEC EDGAR CIK paths
+        _facts_slugs = {
+            (m.group(1), m.group(2), m.group(3))
+            for rc in ranked
+            if (m := re.search(r"/prizes/([^/]+)/(\d{4})/([^/]+)/facts/?$", canonicalize_url(docs[rc.index]["url"]).lower()))
+        }
         dedup_ranked: list = []
         seen_rfc_urls: set[str] = set()
         seen_edgar_acc: set[str] = set()
         for rc in ranked:
             u_norm = re.sub(r"(/rfc/rfc\d+)\.html?$", r"\1", canonicalize_url(docs[rc.index]["url"]))
+            _m_bio = re.search(r"/prizes/([^/]+)/(\d{4})/([^/]+)/biographical/?$", u_norm.lower())
+            if _m_bio and (_m_bio.group(1), _m_bio.group(2), _m_bio.group(3)) in _facts_slugs:
+                continue
             u_norm = re.sub(r"^https?://(?:www\d*\.)?", "https://", u_norm, flags=re.I)
             u_norm = re.sub(r"^https://python\.org/dev/peps/(pep-\d+)/?$", r"https://peps.python.org/\1", u_norm, flags=re.I)
             # Collapse short PEP redirect URLs (peps.python.org/585 -> peps.python.org/pep-0585)

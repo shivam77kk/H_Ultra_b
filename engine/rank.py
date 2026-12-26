@@ -908,6 +908,24 @@ class HybridRanker:
                         src_adj += 4.50
                     elif hit_tt == 0:
                         src_adj -= 4.00
+            # On factual date/dedication/founding/namesake/launch queries, prefer .gov/.edu primary pages
+            # over nonprofit .org brochures or blogs missing the requested fact cue (general TLD rule; excludes /prizes/)
+            if re.search(r"\b(?:dedication|dedicated|founding|founded|birth|born|namesake|named\s+(?:for|after)|launch\s+year|launched)\b", q_low_d):
+                is_primary_ge = bool(re.search(r"^https?://[^/]+\.(?:gov|edu)(?:/|$)", url_l))
+                has_non_ge = any(not re.search(r"^https?://[^/]+\.(?:gov|edu)(?:/|$)", str(d0.get("url", "")).lower()) for d0 in docs)
+                has_auth_gev = any(re.search(r"(?:en\.wikipedia\.org/wiki/|^https?://[^/]+\.(?:gov|edu)(?:/|$))", str(d0.get("url", "")).lower()) for d0 in docs)
+                if is_primary_ge and has_non_ge:
+                    src_adj += 2.40
+                elif (
+                    has_auth_gev
+                    and "/prizes/" not in url_l
+                    and "en.wikipedia.org/wiki/" not in url_l
+                    and re.search(r"^https?://[^/]+\.(?:org|com)(?:/|$)", url_l)
+                ):
+                    if re.search(r"\b(?:dedication|dedicated)\b", q_low_d) and not re.search(r"\bdedicated\b", t_low):
+                        src_adj -= 2.80
+                    elif re.search(r"\b(?:namesake|named\s+(?:for|after))\b", q_low_d) and not re.search(r"\b(?:named\s+(?:for|after)|in\s+honor\s+of)\b", t_low):
+                        src_adj -= 2.80
             if re.search(r"\bdedication\s+year\b|\bdedicated\b", q_low_d):
                 if re.search(r"\bdedicated\b", t_low):
                     src_adj += 2.60

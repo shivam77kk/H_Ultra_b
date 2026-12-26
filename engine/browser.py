@@ -193,7 +193,7 @@ class WarmBrowser:
                                 await submit.first.click()
                             else:
                                 await page.locator(pwd_sel).first.press("Enter")
-                            await page.wait_for_load_state("networkidle", timeout=min(4000, eff_timeout))
+                            await page.wait_for_timeout(600)
                             used_login = True
 
                 response = await page.goto(url, wait_until="domcontentloaded", timeout=eff_timeout)
