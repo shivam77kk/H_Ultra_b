@@ -493,10 +493,24 @@ class Fetcher:
                     rem = max(1.5, eff_deadline - time.monotonic())
                     is_pdf_url = bool(re.search(r"\.pdf(?:\?|$)", url.lower()))
                     is_edgar = "/archives/edgar/data/" in url.lower()
-                    http_to = min(10.0 if is_edgar else (6.0 if is_pdf_url else 7.0), rem)
-                    status, final_url, ctype, body, hdrs, raw_bytes = await self._http_get(
-                        url, account=account, timeout_s=http_to
-                    )
+                    http_to = min(10.0 if (is_edgar or is_pdf_url) else 7.0, rem)
+                    last_exc: Optional[Exception] = None
+                    max_attempts = 2 if is_pdf_url else 1
+                    for _att in range(max_attempts):
+                        rem_att = max(1.5, eff_deadline - time.monotonic())
+                        if _att > 0 and rem_att < 3.5:
+                            break
+                        try:
+                            status, final_url, ctype, body, hdrs, raw_bytes = await self._http_get(
+                                url, account=account, timeout_s=min(http_to, rem_att)
+                            )
+                            last_exc = None
+                            break
+                        except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError) as exc_att:
+                            last_exc = exc_att
+                            continue
+                    if last_exc is not None:
+                        raise last_exc
                     if account and account.cookie.strip():
                         trace.append("account-cookie")
                 except httpx.TimeoutException:

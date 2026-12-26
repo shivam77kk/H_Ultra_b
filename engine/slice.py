@@ -93,13 +93,20 @@ def _expand_table_grid(table: Tag) -> list[list[str]]:
             while (r_idx, c_idx) in occupied:
                 row_cells.append(occupied.pop((r_idx, c_idx)))
                 c_idx += 1
-            # Remove wiki/citation superscript brackets like [1], [a], [note 2] before cell text extraction
+            # Remove wiki/citation superscript brackets like [1], [a], [note 2] and bare th footnote indices before cell text extraction
             for sup in cell.find_all("sup"):
                 s_cls = " ".join(sup.get("class") or []).lower() if isinstance(sup.get("class"), list) else str(sup.get("class") or "").lower()
                 s_txt = sup.get_text(strip=True)
-                if "reference" in s_cls or re.fullmatch(r"\[[^\]]{1,8}\]", s_txt):
+                if (
+                    "reference" in s_cls
+                    or re.fullmatch(r"\[[^\]]{1,8}\]", s_txt)
+                    or (cell.name == "th" and re.fullmatch(r"[\d,\s]+", s_txt))
+                ):
                     sup.decompose()
             text = _clean_cell_text(cell.get_text(" ", strip=True))
+            if cell.name == "th":
+                # Only strip 3+ small comma-separated trailing footnote indices (e.g. "Requests 1, 2, 3, 4"), never dates like "Feb 2, 2019"
+                text = re.sub(r"\s+\d{1,2}(?:\s*,\s*\d{1,2}){2,6}$", "", text).strip()
             try:
                 rowspan = max(1, min(50, int(cell.get("rowspan") or 1)))
             except ValueError:

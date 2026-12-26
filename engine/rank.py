@@ -1600,14 +1600,37 @@ class HybridRanker:
             # Proceedings front matter / accepted counts booster
             if re.search(r"\b(?:front\s+matter|proceedings)\b", q_low):
                 c_low_fm = sl.content.lower()
-                if re.search(r"\b(?:special\s+theme|theme\s+track|industry\s+track|student\s+research|demo\s+track)\b", c_low_fm):
-                    base -= 2.60
-                if re.search(r"\b(?:overall,\s+we\s+received|received\s+(?:more\s+than\s+)?[\d,]+\s+submissions?)\b.{0,120}\baccepted\s+[\d,]+", c_low_fm):
+                is_subset_fm = bool(
+                    re.search(
+                        r"\b(?:special\s+theme|theme\s+track|industry\s+track|student\s+research|demo\s+track|workshop)\b"
+                        r"|among\s+these,\s+\d{1,2}\s+papers?\s+were\s+accepted",
+                        c_low_fm,
+                    )
+                )
+                has_total_stats = bool(
+                    re.search(
+                        r"\bin\s+total,\s+there\s+are\s+[\d,]+\s+papers?\s+accepted\s+to\s+the\s+main\s+conference\b"
+                        r"|\boverall,\s+we\s+received\b.{0,180}\baccepted\s+[\d,]+"
+                        r"|\breceived\s+(?:more\s+than\s+)?[\d,]+\s+submissions?\b.{0,180}\baccepted\s+[\d,]+",
+                        c_low_fm,
+                    )
+                )
+                if has_total_stats and "in total, there are" in c_low_fm and re.search(r"acceptance\s+rate|unique\s+submissions", c_low_fm):
+                    base += 12.50
+                elif has_total_stats and re.search(r"\boverall,\s+we\s+received\b", c_low_fm):
+                    base += 11.00
+                elif has_total_stats:
                     base += 10.00
-                elif re.search(r"\baccepted\s+[\d,]+\s+(?:papers?\s+)?(?:at|to)\s+the\s+main\s+conference|[\d,]+\s+(?:papers?\s+)?were\s+accepted\s+to\s+the\s+main\s+conference", c_low_fm):
+                elif is_subset_fm:
+                    base -= 2.50
+                elif re.search(
+                    r"\baccepted\s+(?:[1-9]\d{2,}|[\d]+,[\d]{3})\s+(?:papers?\s+)?(?:at|to)\s+the\s+main\s+conference"
+                    r"|\b(?:[1-9]\d{2,}|[\d]+,[\d]{3})\s+(?:papers?\s+)?were\s+accepted\s+to\s+the\s+main\s+conference",
+                    c_low_fm,
+                ):
                     base += 8.50
-                elif re.search(r"\b(?:deepest\s+thanks|express\s+my\s+thanks|grateful\s+to\s+our|program\s+chairs?\s*[—\-])\b", c_low_fm) and not re.search(r"\baccepted\s+[\d,]+|[\d,]+\s+papers?\s+were\s+accepted", c_low_fm):
-                    base -= 2.80
+                elif re.search(r"\b(?:deepest\s+thanks|express\s+my\s+thanks|grateful\s+to\s+our|message\s+from\s+the\s+general\s+chair|program\s+chairs?\s*[—\-])\b", c_low_fm):
+                    base -= 3.20
                 elif re.search(r"\b(?:front\s+matter|preface|papers?\s+(?:were\s+)?accepted|submissions?)\b", c_low_fm):
                     base += 0.90
             # Lead intro booster for single-version release notes / blog posts (e.g. go.dev/doc/go1.23 "arrives in August 2024"!)

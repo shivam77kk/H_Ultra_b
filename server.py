@@ -2529,7 +2529,21 @@ async def inspect_endpoint(req: InspectRequest):
                 break
         if num_ft_sent:
             _f_ft = analysis.slices[ordered_idx[0]]
-            _comb_ft = f"{_f_ft.content}\n{num_ft_sent}"
+            _base_ft = _f_ft.content
+            # Trim non-essential billing-boilerplate middle sentences when adding the numeric free-tier line
+            if estimate_tokens(_base_ft) > 220:
+                _kept_sents = [
+                    _s_k.strip()
+                    for _s_k in re.split(r"(?<=[.!?])\s+|\n+", _base_ft)
+                    if _s_k.strip() and re.search(
+                        r"\b(?:free\s+tier|million|gb-second|event\s+function|request\s+price|\$\d|128\s*mb|10,240\s*mb|per\s+month|asynchronous\s+event)\b",
+                        _s_k,
+                        re.I,
+                    )
+                ]
+                if len(_kept_sents) >= 2:
+                    _base_ft = "\n".join(_kept_sents)
+            _comb_ft = f"{_base_ft}\n{num_ft_sent}" if num_ft_sent.lower() not in _base_ft.lower() else _base_ft
             if estimate_tokens(_comb_ft) <= 420:
                 _comb_ft_id = _make_slice_id(analysis.final_url, _f_ft.kind, "pricing-numeric-free-tier", _comb_ft, 0)
                 if not any(s.slice_id == _comb_ft_id for s in analysis.slices):
