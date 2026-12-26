@@ -729,9 +729,9 @@ def test_v15_biography_birth_year_doc_and_slice_and_patch_demotion() -> None:
     r = HybridRanker()
     docs_bio = [
         {"url": "https://en.wikipedia.org/wiki/Louvre_Pyramid", "title": "Louvre Pyramid", "text": "The Louvre Pyramid was designed by I. M. Pei and completed in 1989."},
-        {"url": "https://humansofhistory.com/person/i-m-pei", "title": "I. M. Pei", "text": "I. M. Pei (April 26, 1917 – May 16, 2019) was a Chinese-American architect."},
+        {"url": "https://www.britannica.com/biography/I-M-Pei", "title": "I. M. Pei", "text": "I. M. Pei (April 26, 1917 – May 16, 2019) was a Chinese-American architect."},
     ]
-    assert "i-m-pei" in docs_bio[r.rank_documents("biography birth year of the architect who designed the Louvre Pyramid", docs_bio)[0].index]["url"]
+    assert "i-m-pei" in docs_bio[r.rank_documents("biography birth year of the architect who designed the Louvre Pyramid", docs_bio)[0].index]["url"].lower()
 
     html_bio = """<html><body>
       <h2>Biography</h2><p>Henry Dunant (8 May 1828 – 30 October 1910) was a Swiss humanitarian born in Geneva.</p>

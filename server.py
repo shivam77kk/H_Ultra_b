@@ -1019,6 +1019,39 @@ async def _run_find_pipeline(
                             ),
                         )
 
+    # Multi-hop namesake hop-2: when query asks for the birth date/year of a person "who gave his name to <X>"
+    # (or "named for/after"), extract the namesake person from peeked snippets and run 1 parallel bio search!
+    if (
+        not req.source
+        and re.search(r"\b(?:birth\s+(?:date|year)|born)\b", req.query, re.I)
+        and re.search(r"\b(?:gave\s+(?:his|her|their)\s+name\s+to|named\s+(?:for|after))\b", req.query, re.I)
+        and time.monotonic() < deadline_at - 3.0
+    ):
+        found_person = ""
+        for d_ns in docs[:10]:
+            m_np = re.search(
+                r"\bnamed\s+(?:after|for)\s+(?:the\s+(?:[a-z]+\s+){0,2})?([A-Z][a-z]+(?:\s+[A-Z][a-z.]+){1,2})\b",
+                f"{d_ns.get('title','')} {d_ns.get('text','')}",
+            )
+            if m_np and m_np.group(1).lower() not in {"british columbia", "new york", "united states", "north america"}:
+                found_person = m_np.group(1).strip()
+                break
+        if not found_person:
+            for d_ns in docs[:10]:
+                m_np2 = re.search(r"\b([A-Z][a-z]+\s+[A-Z][a-z]+)\b.{0,20}\b(?:explorer|architect|engineer|founder)\b", f"{d_ns.get('title','')} {d_ns.get('text','')}")
+                if m_np2 and m_np2.group(1).lower() not in {"british columbia", "new york", "united states", "north america"}:
+                    found_person = m_np2.group(1).strip()
+                    break
+        if found_person:
+            m_rw = re.search(r"\b(explorer|architect|engineer|inventor|founder|scientist|astrophysicist|physicist|chemist)\b", req.query, re.I)
+            rw_s = f" {m_rw.group(1).lower()}" if m_rw else ""
+            ns_hits, _, _ = await fetcher.search_open_web(f"{found_person}{rw_s} born biography site:en.wikipedia.org", max_results=3, deadline_at=min(deadline_at - 2.0, time.monotonic() + 3.0))
+            for nh in ns_hits:
+                cu_nh = canonicalize_url(nh.url)
+                if cu_nh not in seen_urls:
+                    seen_urls.add(cu_nh)
+                    docs.insert(0, _hit_to_doc(nh))
+
     # Nobel / prize: (1) upgrade /biographical/, /history/, /speedread/ -> sibling /facts/ (concise birth+year!)
     # (2) follow /summary/ (directly or inferred from a sibling /facts/) to discover ALL co-laureate /facts/ pages!
     if re.search(r"\b(?:nobel|laureate|co-laureate|co-recipient|peace\s+prize|chemistry\s+prize|physics\s+prize)\b", req.query, re.I) and not req.source:
@@ -1075,6 +1108,112 @@ async def _run_find_pipeline(
                             b_idx = plain_fl.lower().find("born:")
                             snip_fl = plain_fl[max(0, b_idx - 120): b_idx + 1400] if b_idx >= 0 else plain_fl[:1500]
                         docs.insert(0, _hit_to_doc(SearchHit(url=abs_fl, title=f"{slug_n} — Facts", snippet=snip_fl, source="nobel_facts")))
+
+    # Official Nobel Prize Foundation JSON API 2.1 grounder (runs AFTER /summary/ follow so EVERY sibling /facts/ URL is already in docs!)
+    if (
+        re.search(r"\b(?:nobel|laureate|co-laureate|co-recipient|peace\s+prize|chemistry\s+prize|physics\s+prize|medicine)\b", req.query, re.I)
+        and not req.source
+        and time.monotonic() < deadline_at - 1.5
+    ):
+        _cat3_map = {"physics": "phy", "chemistry": "che", "medicine": "med", "peace": "pea", "literature": "lit", "economic-sciences": "eco"}
+        prize_key: Optional[tuple[str, str, str]] = None
+        for d_nb in docs[:10]:
+            m_pk = re.search(r"nobelprize\.org/prizes/([a-z\-]+)/(\d{4})/", str(d_nb.get("url", "")).lower())
+            if m_pk and m_pk.group(1) in _cat3_map:
+                cat_full = m_pk.group(1)
+                yr_pk = m_pk.group(2)
+                if prize_key is None or (re.search(r"\b(?:first|earliest|before\s+joint)\b", req.query, re.I) and int(yr_pk) < int(prize_key[1])):
+                    prize_key = (cat_full, yr_pk, _cat3_map[cat_full])
+        if prize_key is not None:
+            cat_full, yr_pk, cat3 = prize_key
+            try:
+                import json as _j_nb
+                import unicodedata as _ud_nb
+                pg_np = await fetcher.fetch(
+                    f"https://api.nobelprize.org/2.1/nobelPrize/{cat3}/{yr_pk}",
+                    account=None,
+                    deadline_at=min(deadline_at - 1.0, time.monotonic() + 2.5),
+                )
+                if not pg_np.error and pg_np.status_code == 200 and pg_np.body_text:
+                    arr_np = _j_nb.loads(pg_np.body_text)
+                    laurs = (arr_np[0].get("laureates") or []) if isinstance(arr_np, list) and arr_np else []
+                    l_ids = [str(l["id"]) for l in laurs if isinstance(l, dict) and l.get("id")][:4]
+                    if l_ids:
+                        l_pages = await asyncio.gather(
+                            *[fetcher.fetch(f"https://api.nobelprize.org/2.1/laureate/{lid}", account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.5)) for lid in l_ids],
+                            return_exceptions=True,
+                        )
+                        q_low_nb = req.query.lower()
+                        want_gender = "male" if re.search(r"\b(?:male|husband|son-in-law)\b", q_low_nb) else ("female" if re.search(r"\b(?:woman|female|daughter|wife|mother)\b", q_low_nb) else "")
+                        m_cb_nb = re.search(r"\b([a-z]{3,18})[- ]born\b|\bborn\s+(?:in|at)\s+([a-z]{3,18})\b", q_low_nb)
+                        want_city_nb = (m_cb_nb.group(1) or m_cb_nb.group(2)).lower() if m_cb_nb else ""
+                        for lp in l_pages:
+                            if isinstance(lp, BaseException) or lp.error or lp.status_code != 200 or not lp.body_text:
+                                continue
+                            obj_l = _j_nb.loads(lp.body_text)
+                            if not isinstance(obj_l, list) or not obj_l:
+                                continue
+                            li = obj_l[0]
+                            name_l = (li.get("knownName") or li.get("orgName") or {}).get("en") or ""
+                            gen_l = str(li.get("gender") or "").lower()
+                            b_obj = li.get("birth") or li.get("founded") or {}
+                            b_date = str(b_obj.get("date") or "")
+                            bp = b_obj.get("place") or {}
+                            b_city = str((bp.get("city") or {}).get("en") or "")
+                            b_country = str((bp.get("country") or {}).get("en") or "")
+                            b_loc = str((bp.get("locationString") or {}).get("en") or f"{b_city}, {b_country}")
+                            _ascii_n = _ud_nb.normalize("NFKD", name_l.lower()).encode("ascii", "ignore").decode()
+                            name_toks = [re.sub(r"[^a-z]", "", w) for w in _ascii_n.split() if len(w) >= 3]
+                            first_t = name_toks[0][:4] if name_toks else ""
+                            last_t = name_toks[-1] if name_toks else ""
+                            best_sl = ""
+                            best_sc = -1
+                            for d_chk in docs:
+                                m_sl = re.search(rf"nobelprize\.org/prizes/{re.escape(cat_full)}/{yr_pk}/([^/]+)/", str(d_chk.get("url", "")).lower())
+                                if not m_sl:
+                                    continue
+                                sl_cand = m_sl.group(1)
+                                if sl_cand == "summary":
+                                    continue
+                                sc = 0
+                                if last_t and sl_cand == last_t:
+                                    sc += 4
+                                elif last_t and last_t in sl_cand:
+                                    sc += 2
+                                if first_t and first_t in sl_cand:
+                                    sc += 5
+                                if "curie" in sl_cand and "curie" not in name_l.lower():
+                                    sc -= 4
+                                if sc > best_sc and sc >= 2:
+                                    best_sc = sc
+                                    best_sl = sl_cand
+                            slug_match = best_sl or last_t
+                            is_match = False
+                            if want_gender and gen_l == want_gender:
+                                is_match = True
+                            if want_city_nb and want_city_nb in b_loc.lower():
+                                is_match = True
+                            if not want_city_nb and b_city and b_city.lower() in q_low_nb:
+                                is_match = True
+                            for d_tag in docs:
+                                u_tag = str(d_tag.get("url", "")).lower()
+                                if f"/{yr_pk}/" in u_tag and slug_match and f"/{slug_match}/" in u_tag:
+                                    if want_gender or want_city_nb or (b_city and b_city.lower() in q_low_nb):
+                                        d_tag["nobel_api_match"] = True if is_match else False
+                                    if b_date:
+                                        d_tag["text"] = f"{d_tag.get('text', '')} Born: {b_date}, {b_loc} ({gen_l})".strip()
+                            if is_match and slug_match and not any(f"/{yr_pk}/{slug_match}/facts" in str(d_e.get("url", "")).lower() for d_e in docs):
+                                facts_u = f"https://www.nobelprize.org/prizes/{cat_full}/{yr_pk}/{slug_match}/facts/"
+                                chk_f = await fetcher.fetch(facts_u, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.0))
+                                if not chk_f.error and chk_f.status_code == 200:
+                                    cu_i = canonicalize_url(facts_u)
+                                    if cu_i not in seen_urls:
+                                        seen_urls.add(cu_i)
+                                        d_inj = _hit_to_doc(SearchHit(url=facts_u, title=f"{name_l} — Facts", snippet=f"{name_l} Nobel Prize {yr_pk} Born: {b_date}, {b_loc} ({gen_l})", date=b_date if re.match(r"^\d{4}-\d{2}-\d{2}$", b_date) else None, source="nobel_api"))
+                                        d_inj["nobel_api_match"] = True
+                                        docs.insert(0, d_inj)
+            except Exception:  # noqa: BLE001
+                pass
 
     # Freshness filtering annotation (keep fresh first; never wipe all results if none dated)
     max_age = req.freshness.max_age_days if req.freshness else None

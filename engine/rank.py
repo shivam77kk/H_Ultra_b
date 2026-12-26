@@ -240,7 +240,7 @@ class HybridRanker:
                 return True
             if re.search(r"(?:/posts/|/popular/|/fb-answers/|/item\?id=|/talk:|/video/|on-ipfs|list-manage\.com/track|/study-docs/|/study-notes/)", u):
                 return True
-            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref|worldatlas|geneastar|cloudconsole|icytales|foxbusiness|prabook)\.|^https?://(?:www\.)?wuli\.wiki(?:/|$)|^https?://tip\.golang\.org/|^https?://(?:www\.)?[a-z0-9\-]*tickets[a-z0-9\-]*\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench|/nomination/archive/|/inductees/|/\d+-fun-fact|science\.nasa\.gov/resource/)", u):
+            if re.search(r"(?:^https?://(?:www\.)?(?:alamy|shutterstock|gettyimages|chegg|vedantu|quizlet|coursehero|studocu|brainscape|grokipedia|facebook|instagram|tiktok|pinterest|sporcle|youtube|vimeo|handwiki|thebettervacation|olympic-museum|scribd|deepwiki|peerspot|capterra|g2|trustradius|studyguides|everybodywiki|usage|preprice|itechguides|rinconeducativo|freshports|protobuf|rizzolibookstore|httpref|worldatlas|geneastar|cloudconsole|icytales|foxbusiness|prabook|humansofhistory|slideshare|paristopten|thefamouspeople|historydata|archania)\.|^https?://(?:www\.)?wuli\.wiki(?:/|$)|^https?://tip\.golang\.org/|^https?://adjkjc\.github\.io/|^https?://[^/]*\.vercel\.app/|^https?://(?:www\.)?linkedin\.com/pulse/|^https?://(?:www\.)?threads\.com/|^https?://(?:www\.)?[a-z0-9\-]*tickets[a-z0-9\-]*\.|^https?://(?:www\.)?google\.com/goto\?|^https?://(?:[^/]+\.)?(?:nina\.az|p2hp\.com|sqrt\.in)|^https?://developers\.slashdot\.org/|^https?://youtu\.be/|baike\.baidu\.com|daobook\.github\.io|rfc-translater|github\.io/footnote/|financebench|/nomination/archive/|/inductees/|/\d+-fun-fact|science\.nasa\.gov/resource/)", u):
                 return True
             if "official" in q_low_d and "/draft/" in u:
                 return True
@@ -318,8 +318,8 @@ class HybridRanker:
                 if re.search(r"/releaselog/\d+_\d+_[1-9]\d*\.html", u):
                     return True
             if is_10k_q and target_fy and "/archives/edgar/data/" in u:
-                # Filter SEC comment letters (filename1.htm), XBRL report viewer stubs (R1.htm), raw .txt submissions, and Exhibit 31/32 certifications!
-                if re.search(r"(?:/filename\d+\.html?$|/r\d{1,3}\.html?$|\.txt(?:\?|$)|(?:x|-)exhibit[-_]?\d+|exhibit[-_]?(?:3[12]|10|21|23))", u):
+                # Filter SEC comment letters (filename1.htm/pdf), XBRL stubs (R1.htm), raw .txt, Form S-8, and Exhibit 31/32!
+                if re.search(r"(?:/filename\d+\.(?:html?|pdf)$|/r\d{1,3}\.html?$|\.txt(?:\?|$)|ds8\.html?$|s[-_]?8\.html?|(?:x|-)exhibit[-_]?\d+|exhibit[-_]?(?:3[12]|10|21|23))", u):
                     return True
                 m_a = re.search(r"/000\d{7}(\d{2})\d{6}/", u)
                 if m_a and abs((2000 + int(m_a.group(1))) - target_fy) >= 2:
@@ -450,6 +450,15 @@ class HybridRanker:
             ]
             if official_lts_rel:
                 clean_orig = official_lts_rel
+        # On namesake queries, drop plain http:// non-gov/edu/org spam blogs when an HTTPS Wikipedia/official page exists
+        if re.search(r"\b(?:namesake|named\s+(?:for|after))\b", q_low_d):
+            https_auth = [
+                i for i in (clean_orig or list(range(n)))
+                if str(docs[i].get("url", "")).lower().startswith("https://")
+                and re.search(r"(?:en\.wikipedia\.org/wiki/|\.(?:gov|edu|org)(?:/|$))", str(docs[i].get("url", "")).lower())
+            ]
+            if https_auth:
+                clean_orig = https_auth
         # Dead/blocked-host exclusion: drop known 400/403 hosts when >=1 healthy unblocked candidate remains!
         unblocked_only = [i for i in (clean_orig or list(range(n))) if not docs[i].get("blocked_host")]
         if unblocked_only:
@@ -766,8 +775,8 @@ class HybridRanker:
                     src_adj -= 3.20
                 if re.search(r"(?:parametric-architecture\.com|humansofhistory\.com|extime\.com)", url_l):
                     src_adj -= 2.80
-                if re.search(r"(?:worldatlas\.com|/rivers/)", url_l) and re.search(r"\b(?:explorer|birth|born|biography)\b", q_low_d):
-                    src_adj -= 3.00
+                if re.search(r"(?:worldatlas\.com|/rivers/|wikipedia\.org/wiki/[^/]*_river$)", url_l) and re.search(r"\b(?:explorer|birth|born|biography)\b", q_low_d):
+                    src_adj -= 4.50
                 m_city_b = re.search(r"\b([a-z]{3,18})[- ]born\b|\bborn\s+(?:in|at)\s+([a-z]{3,18})\b", q_low_d)
                 if m_city_b:
                     want_city = (m_city_b.group(1) or m_city_b.group(2)).lower()
@@ -784,15 +793,35 @@ class HybridRanker:
                 if "/summary/" in url_l:
                     src_adj -= 1.80
             # Nobel/prize domain isolation + earliest-award selection + co-laureate gender disambiguation!
+            # On namesake / dedication / launch queries, prefer docs stating the exact namesake or "dedicated" fact
+            if re.search(r"\b(?:namesake|named\s+(?:for|after))\b", q_low_d):
+                if re.search(r"\bnamed\s+(?:for|after)\s+[A-Z][a-z]+", f"{d.get('title','')} {d.get('text','')}"):
+                    src_adj += 4.00
+                    if "en.wikipedia.org/wiki/" in url_l:
+                        src_adj += 2.80
+                if url_l.startswith("http://") and not re.search(r"\.(?:gov|edu|org)(?:/|$)", url_l):
+                    src_adj -= 2.40
+                elif "toureiffel.paris" in url_l and "eiffel" not in t_low:
+                    src_adj -= 1.80
+            if re.search(r"\bdedication\s+year\b|\bdedicated\b", q_low_d):
+                if re.search(r"\bdedicated\b", t_low):
+                    src_adj += 2.60
+                if re.search(r"/history-continued\.htm", url_l) and "dedicated" not in t_low:
+                    src_adj -= 2.00
             if re.search(r"\b(?:nobel|laureate|co-laureate|co-recipient)\b", q_low_d):
                 if not re.search(r"\b(?:nobel|laureate|prize)\b", f"{d.get('title','')} {d.get('text','')}".lower()):
                     src_adj -= 3.20
                 if "/prizes/" in url_l:
                     src_adj += 1.60
                 if re.search(r"/facts/?$", url_l):
-                    src_adj += 3.50
-                elif re.search(r"/(?:history|speedread|summary|press-release)/?$", url_l):
-                    src_adj -= 2.50
+                    src_adj += 5.50
+                elif re.search(r"/(?:history|speedread|summary|press-release|biographical)/?$", url_l):
+                    src_adj -= 2.80
+                # Grounded Nobel API match bonus (injected by server.py official api.nobelprize.org/2.1 lookup)
+                if d.get("nobel_api_match") is True:
+                    src_adj += 12.00
+                elif d.get("nobel_api_match") is False:
+                    src_adj -= 8.00
                 # H-MH-12: "first Nobel Peace Prize ... before joint" -> pick earliest matching /prizes/<cat>/<YYYY>/!
                 m_py = re.search(r"/prizes/([^/]+)/(\d{4})/", url_l)
                 if m_py and re.search(r"\b(?:first|earliest|before\s+joint)\b", q_low_d):
@@ -1227,8 +1256,10 @@ class HybridRanker:
             if sl.tokens < 12 and re.fullmatch(r"[\d\s().\-+]+", sl.content.strip()):
                 base -= 5.00
             if re.search(r"\b(?:namesake|named\s+(?:for|after)|origin\s+of\s+name|original\s+designer|father\s+of|architect)\b", q_low):
+                if sl.kind == "section" and re.search(r"\b(?:uses|economy|ecology|hydrology|fisheries|wildlife|tourism)\b", f"{sl.title} {sl.heading}".lower()) and not re.search(r"\bnamed\s+(?:for|after)\b", sl.content, re.I):
+                    base -= 4.50
                 if sl.kind == "section" and re.search(r"\b(?:named\s+(?:for|after)\s+[A-Z]|designed\s+by\s+[A-Z]|original\s+designer|in\s+honou?r\s+of\s+[A-Z])\b", sl.content):
-                    base += 4.00
+                    base += 8.00
                 elif sl.kind == "section" and re.search(r"\b(?:named\s+(?:for|after)|designed\s+by|architect|father\s+of)\b", sl.content, re.I):
                     base += 2.00
                 if sl.kind == "section" and re.search(r"\b[A-Z][a-z]+\s+[A-Z]\.\s+[A-Z][a-z]+\b", sl.content):
