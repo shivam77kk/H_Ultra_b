@@ -1036,7 +1036,13 @@ async def _run_find_pipeline(
                     cu_sq = canonicalize_url(sq_u)
                     if cu_sq not in seen_urls:
                         seen_urls.add(cu_sq)
-                        docs.insert(0, _hit_to_doc(SearchHit(url=sq_u, title=f"SQLite Release {pick_sq[2]} On {pick_sq[0]}", snippet=f"SQLite version {pick_sq[2]} released {pick_sq[0]} official release log", date=pick_sq[0], source="sqlite_chronology")))
+                        d_sq = _hit_to_doc(SearchHit(url=sq_u, title=f"SQLite Release {pick_sq[2]} On {pick_sq[0]}", snippet=f"SQLite version {pick_sq[2]} released {pick_sq[0]} official release log", date=pick_sq[0], source="sqlite_chronology"))
+                        d_sq["exact_release_match"] = True
+                        docs.insert(0, d_sq)
+                    else:
+                        for d_ex_sq in docs:
+                            if canonicalize_url(str(d_ex_sq.get("url", ""))) == cu_sq:
+                                d_ex_sq["exact_release_match"] = True
                     if qt.wants_prior_edition:
                         max_rel = valid_sq[0][1].lower()
                         docs[:] = [d_s for d_s in docs if max_rel not in str(d_s.get("url", "")).lower()]

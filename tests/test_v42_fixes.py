@@ -23,3 +23,27 @@ def test_v42_exact_bio_match_beats_associated_researcher() -> None:
     ]
     ranked = r.rank_documents("birth year of the astrophysicist observatory is named for", docs)
     assert docs[ranked[0].index]["url"].endswith("/Target_Person")
+
+
+def test_v43_embed_cache_thread_safety_under_eviction() -> None:
+    import concurrent.futures
+    import numpy as np
+
+    class _DummyEmbedder:
+        def encode(self, texts, normalize_embeddings=True, batch_size=32, show_progress_bar=False):
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+    r = HybridRanker()
+    r._embedder = _DummyEmbedder()
+
+    def worker(wid: int) -> int:
+        for step in range(40):
+            batch = [f"w{wid}-s{step}-i{i}" for i in range(40)]
+            arr = r.embed_texts(batch)
+            assert arr is not None and arr.shape == (40, 4)
+        return wid
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(worker, range(6)))
+    assert len(results) == 6
+

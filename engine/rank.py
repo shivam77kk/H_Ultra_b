@@ -151,28 +151,28 @@ class HybridRanker:
         if not hasattr(self, "_txt_vec_cache"):
             self._txt_vec_cache: dict[str, np.ndarray] = {}
         keys = [t[:512] for t in texts]
-        miss_pos: list[int] = []
-        miss_txts: list[str] = []
-        seen_miss: dict[str, int] = {}
-        for idx, k in enumerate(keys):
-            if k not in self._txt_vec_cache and k not in seen_miss:
-                seen_miss[k] = len(miss_txts)
-                miss_pos.append(idx)
-                miss_txts.append(texts[idx][:900])
-        if miss_txts:
-            with self._embed_lock:
+        with self._embed_lock:
+            miss_pos: list[int] = []
+            miss_txts: list[str] = []
+            seen_miss: dict[str, int] = {}
+            for idx, k in enumerate(keys):
+                if k not in self._txt_vec_cache and k not in seen_miss:
+                    seen_miss[k] = len(miss_txts)
+                    miss_pos.append(idx)
+                    miss_txts.append(texts[idx][:900])
+            if miss_txts:
                 vecs_m = self._embedder.encode(
                     miss_txts,
                     normalize_embeddings=True,
                     batch_size=32,
                     show_progress_bar=False,
                 )
-            arr_m = np.asarray(vecs_m, dtype=np.float32)
-            for k, v in zip([keys[p] for p in miss_pos], arr_m):
-                if len(self._txt_vec_cache) > 2048:
-                    self._txt_vec_cache.pop(next(iter(self._txt_vec_cache)))
-                self._txt_vec_cache[k] = v
-        return np.asarray([self._txt_vec_cache[k] for k in keys], dtype=np.float32)
+                arr_m = np.asarray(vecs_m, dtype=np.float32)
+                for k, v in zip([keys[p] for p in miss_pos], arr_m):
+                    if len(self._txt_vec_cache) > 2048:
+                        self._txt_vec_cache.pop(next(iter(self._txt_vec_cache)), None)
+                    self._txt_vec_cache[k] = v
+            return np.asarray([self._txt_vec_cache[k] for k in keys], dtype=np.float32)
 
     def rerank_pairs(self, query: str, texts: list[str]) -> Optional[list[float]]:
         if self._reranker is None or not texts:
@@ -340,8 +340,8 @@ class HybridRanker:
                 if re.search(r"/releaselog/\d+_\d+_[1-9]\d*\.html", u):
                     return True
             if is_10k_q and target_fy and "/archives/edgar/data/" in u:
-                # Filter SEC comment letters (filename1.htm/pdf), XBRL stubs (R1.htm), raw .txt, Form S-8, and Exhibit 31/32!
-                if re.search(r"(?:/filename\d+\.(?:html?|pdf)$|/r\d{1,3}\.html?$|\.txt(?:\?|$)|ds8\.html?$|s[-_]?8\.html?|(?:x|-)exhibit[-_]?\d+|exhibit[-_]?(?:3[12]|10|21|23))", u):
+                # Filter SEC comment letters (filename1.htm/pdf), XBRL stubs (R1.htm), raw .txt, Form S-8, and Exhibit 31/32 (including ex31_1/ex31_2)!
+                if re.search(r"(?:/filename\d+\.(?:html?|pdf)$|/r\d{1,3}\.html?$|\.txt(?:\?|$)|ds8\.html?$|s[-_]?8\.html?|(?:x|-)exhibit[-_]?\d+|exhibit[-_]?(?:3[12]|10|21|23)|[-_]ex\d{1,2}[_-]\d+\.html?$)", u):
                     return True
                 m_a = re.search(r"/000\d{7}(\d{2})\d{6}/", u)
                 if m_a and abs((2000 + int(m_a.group(1))) - target_fy) >= 2:
@@ -565,26 +565,28 @@ class HybridRanker:
         doc_vecs: Optional[np.ndarray] = None
         role_vec_cached: Optional[np.ndarray] = None
         if self._embedder is not None:
-            need_prompts: list[str] = []
-            if q_prompt not in self._q_vec_cache:
-                need_prompts.append(q_prompt)
-            if role_prompt and role_prompt not in self._q_vec_cache:
-                need_prompts.append(role_prompt)
+            with self._embed_lock:
+                need_prompts: list[str] = []
+                if q_prompt not in self._q_vec_cache:
+                    need_prompts.append(q_prompt)
+                if role_prompt and role_prompt not in self._q_vec_cache:
+                    need_prompts.append(role_prompt)
             all_vecs = self.embed_texts(need_prompts + texts)
             if all_vecs is not None and len(all_vecs) == len(need_prompts) + n:
                 off = 0
-                for pr in need_prompts:
-                    if len(self._q_vec_cache) > 256:
-                        self._q_vec_cache.pop(next(iter(self._q_vec_cache)))
-                    self._q_vec_cache[pr] = all_vecs[off]
-                    off += 1
+                with self._embed_lock:
+                    for pr in need_prompts:
+                        if len(self._q_vec_cache) > 256:
+                            self._q_vec_cache.pop(next(iter(self._q_vec_cache)), None)
+                        self._q_vec_cache[pr] = all_vecs[off]
+                        off += 1
+                    qv = self._q_vec_cache.get(q_prompt)
+                    if role_prompt:
+                        role_vec_cached = self._q_vec_cache.get(role_prompt)
                 doc_vecs = all_vecs[off:]
-                qv = self._q_vec_cache.get(q_prompt)
                 if qv is not None:
                     dense = (doc_vecs @ qv).tolist()
                     rank_lists.append(sorted(range(n), key=lambda i: dense[i], reverse=True))
-                if role_prompt:
-                    role_vec_cached = self._q_vec_cache.get(role_prompt)
 
         # 3. Reciprocal Rank Fusion
         fused = _rrf_fuse(rank_lists, n, k=60)
@@ -915,7 +917,7 @@ class HybridRanker:
                         src_adj += 2.20
                     elif re.search(r"\b(?:husband\s+of|son-in-law|\bhe\s+was\b|\bhis\s+wife\b)\b", d_txt_g):
                         src_adj -= 3.20
-            if d.get("exact_bio_match") is True:
+            if d.get("exact_bio_match") is True or d.get("exact_release_match") is True:
                 src_adj += 12.00
             # Demote ticket resellers and medical/paywall stub pages
             if re.search(r"(?:-tickets\.com|getyourguide\.com|viator\.com|klook\.com|tiqets\.com)", url_l):

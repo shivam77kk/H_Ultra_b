@@ -329,12 +329,17 @@ class Fetcher:
         wall_end = time.monotonic() + eff_timeout
         host_low = (urlsplit(url).hostname or "").lower()
         if "sec.gov" in host_low:
-            # Gentle per-host pacing so burst 10-K requests avoid SEC automated 403 rate limits
-            last_sec = getattr(self, "_sec_last_req_ts", 0.0)
-            wait_sec = max(0.0, 0.22 - (time.monotonic() - last_sec))
-            if wait_sec > 0:
-                await asyncio.sleep(wait_sec)
-            self._sec_last_req_ts = time.monotonic()
+            # Serialized per-host pacing so concurrent 10-K requests avoid SEC automated 403 rate limits
+            sec_lock = getattr(self, "_sec_lock", None)
+            if sec_lock is None:
+                sec_lock = asyncio.Lock()
+                self._sec_lock = sec_lock
+            async with sec_lock:
+                last_sec = getattr(self, "_sec_last_req_ts", 0.0)
+                wait_sec = max(0.0, 0.45 - (time.monotonic() - last_sec))
+                if wait_sec > 0:
+                    await asyncio.sleep(wait_sec)
+                self._sec_last_req_ts = time.monotonic()
         async with self._client.stream("GET", url, headers=headers, timeout=eff_timeout) as resp:
             chunks: list[bytes] = []
             total = 0
