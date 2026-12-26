@@ -1087,6 +1087,79 @@ def analyze_page(
         if payload is not None:
             from engine.safety import looks_like_injection as _js_inj, strip_zero_width as _js_zw
             from engine.models import make_warning as _js_mkw
+            # Structured court-opinion JSON (e.g. Caselaw Access Project static.case.law): preserve majority vs dissent provenance & decision_date!
+            cb = payload.get("casebody") if isinstance(payload, dict) else None
+            if isinstance(cb, dict) and isinstance(cb.get("opinions"), list) and cb["opinions"]:
+                raw_dd = str(payload.get("decision_date") or "").strip()
+                cap_date = raw_dd[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", raw_dd) else None
+                cap_title = str(payload.get("name_abbreviation") or payload.get("name") or url.rsplit("/", 1)[-1])
+                cap_slices: list[PageSlice] = []
+                plain_parts: list[str] = []
+                s_ord = 0
+                for op in cb["opinions"]:
+                    if not isinstance(op, dict):
+                        continue
+                    op_type = str(op.get("type") or "majority").strip().lower()
+                    prov = "official-opinion" if op_type == "majority" else f"court-{op_type}"
+                    op_txt = _js_zw(str(op.get("text") or ""))
+                    if not op_txt.strip():
+                        continue
+                    plain_parts.append(op_txt)
+                    paras = [p.strip() for p in re.split(r"\n{1,}", op_txt) if p.strip()]
+                    buf = ""
+                    for para in paras:
+                        cand_buf = f"{buf}\n{para}".strip() if buf else para
+                        if estimate_tokens(cand_buf) > 220 and buf:
+                            lbl_op = f"{op_type.title()} opinion"
+                            sid_op = _make_slice_id(eff_url, "section", lbl_op, buf, s_ord)
+                            cap_slices.append(
+                                PageSlice(
+                                    slice_id=sid_op,
+                                    kind="section",
+                                    title=clip_chars(f"[{lbl_op}] {cap_title}", 110),
+                                    content=buf,
+                                    tokens=estimate_tokens(buf),
+                                    heading=lbl_op,
+                                    provenance=prov,
+                                    date=cap_date,
+                                    raw_order=s_ord,
+                                )
+                            )
+                            s_ord += 1
+                            buf = para
+                        else:
+                            buf = cand_buf
+                    if buf:
+                        lbl_op = f"{op_type.title()} opinion"
+                        sid_op = _make_slice_id(eff_url, "section", lbl_op, buf, s_ord)
+                        cap_slices.append(
+                            PageSlice(
+                                slice_id=sid_op,
+                                kind="section",
+                                title=clip_chars(f"[{lbl_op}] {cap_title}", 110),
+                                content=buf,
+                                tokens=estimate_tokens(buf),
+                                heading=lbl_op,
+                                provenance=prov,
+                                date=cap_date,
+                                raw_order=s_ord,
+                            )
+                        )
+                        s_ord += 1
+                plain_cap = "\n\n".join(plain_parts)[:100_000]
+                return PageAnalysis(
+                    url=url,
+                    final_url=eff_url,
+                    title=cap_title,
+                    doc_date=cap_date,
+                    full_text_tokens=estimate_tokens(plain_cap),
+                    slices=cap_slices,
+                    warnings=warnings,
+                    safety=SafetyReport(cleaned_html=raw_html),
+                    charts=[],
+                    rule_events=extract_rule_events(plain_cap, eff_url),
+                    plain_text=plain_cap,
+                )
             slices, _ = _slice_structured_json(payload, eff_url, None, 0)
             plain = _js_zw(raw_html[:100_000])
             if _js_inj(plain):

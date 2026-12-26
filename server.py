@@ -1713,6 +1713,48 @@ async def _run_find_pipeline(
                             continue
                 if verified_pdf_hits:
                     break
+        # General Harvard Caselaw Access Project (static.case.law) structured reporter JSON resolver
+        # (preserves exact decision_date and majority vs dissent opinion provenance for F.2d/F.3d citations!)
+        cap_hits: list[dict[str, Any]] = []
+        m_cap_cit = re.search(r"\b(\d{1,4})\s+(F\.(?:2d|3d))\s+(\d{1,4})\b", req.query, re.I)
+        if m_cap_cit and time.monotonic() < deadline_at - 1.0:
+            import json as _j_cap
+            _cap_rep = "f3d" if "3d" in m_cap_cit.group(2).lower() else "f2d"
+            _cap_vol = m_cap_cit.group(1)
+            _cap_pg = f"{int(m_cap_cit.group(3)):04d}"
+            for _cap_idx in ("01", "02"):
+                if time.monotonic() >= deadline_at - 0.8:
+                    break
+                _cap_url = f"https://static.case.law/{_cap_rep}/{_cap_vol}/cases/{_cap_pg}-{_cap_idx}.json"
+                _pg_cap = await fetcher.fetch(_cap_url, account=None, deadline_at=min(deadline_at - 0.6, time.monotonic() + 2.2))
+                if _pg_cap.error or _pg_cap.status_code != 200 or not _pg_cap.body_text:
+                    break
+                try:
+                    _obj_cap = _j_cap.loads(_pg_cap.body_text)
+                except Exception:  # noqa: BLE001
+                    break
+                if not isinstance(_obj_cap, dict):
+                    break
+                _nm_cap = f"{_obj_cap.get('name', '')} {_obj_cap.get('name_abbreviation', '')}".lower()
+                if pa_l in _nm_cap and pb_l in _nm_cap:
+                    _dd_cap = str(_obj_cap.get("decision_date") or "").strip()[:10]
+                    _dt_cap = _dd_cap if re.match(r"^\d{4}-\d{2}-\d{2}$", _dd_cap) else None
+                    _ttl_cap = str(_obj_cap.get("name_abbreviation") or _obj_cap.get("name") or f"{m_pv.group(1)} v. {m_pv.group(2)}")
+                    _d_cap = _hit_to_doc(
+                        SearchHit(
+                            url=_cap_url,
+                            title=f"{_ttl_cap} ({m_cap_cit.group(1)} {m_cap_cit.group(2)} {m_cap_cit.group(3)})",
+                            snippet=f"Official reporter opinion {_obj_cap.get('name') or _ttl_cap} decided {_dt_cap or ''}".strip(),
+                            date=_dt_cap,
+                            source="caselaw_access_project",
+                        )
+                    )
+                    _d_cap["docket_verified"] = True
+                    _d_cap["alt_legal_companion"] = True
+                    cap_hits.append(_d_cap)
+                    break
+        if cap_hits:
+            verified_pdf_hits = cap_hits + verified_pdf_hits
         if verified_pdf_hits:
             # Keep verified official PDF at [0] plus up to 1 matching alternate legal source (never drop to len=1 unnecessarily!)
             v_urls = {canonicalize_url(dv["url"]) for dv in verified_pdf_hits}
@@ -1752,6 +1794,42 @@ async def _run_find_pipeline(
             docs[:] = verified_pdf_hits + alt_legal
         elif alt_search_task is not None and not alt_search_task.done():
             alt_search_task.cancel()
+
+    # General Britannica -> Wikipedia canonical REST summary probe: when biography/origin queries surface
+    # a Britannica bio URL without any Wikipedia article (e.g. initialed/variant Wikipedia titles), resolve canonical redirect!
+    if (
+        not req.source
+        and time.monotonic() < deadline_at - 1.2
+        and re.search(r"\b(?:birth|born|biography|who\s+was|who\s+designed|architect|designer|explorer|scientist|inventor)\b", req.query, re.I)
+        and not any("en.wikipedia.org/wiki/" in str(d_w.get("url", "")).lower() for d_w in docs[:4])
+    ):
+        for d_br in docs[:4]:
+            m_br = re.match(r"^https?://(?:www\.)?britannica\.com/biography/([A-Za-z0-9\-]+)", str(d_br.get("url", "")), re.I)
+            if not m_br:
+                continue
+            slug_br = m_br.group(1).replace("-", "_")
+            try:
+                import json as _j_br
+                api_br = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug_br}"
+                pg_br = await fetcher.fetch(api_br, account=None, deadline_at=min(deadline_at - 0.8, time.monotonic() + 2.0))
+                if not pg_br.error and pg_br.status_code == 200 and pg_br.body_text:
+                    obj_br = _j_br.loads(pg_br.body_text)
+                    ext_br = str(obj_br.get("extract") or "")
+                    if isinstance(obj_br, dict) and obj_br.get("type") != "disambiguation" and len(ext_br) >= 60:
+                        wiki_br = str((obj_br.get("content_urls") or {}).get("desktop", {}).get("page") or f"https://en.wikipedia.org/wiki/{slug_br}")
+                        cu_br = canonicalize_url(wiki_br)
+                        if cu_br not in seen_urls:
+                            seen_urls.add(cu_br)
+                            d_bw = _hit_to_doc(SearchHit(url=wiki_br, title=f"{obj_br.get('title') or m_br.group(1).replace('-', ' ')} - Wikipedia", snippet=ext_br[:600], source="britannica_wiki"))
+                            d_bw["exact_bio_match"] = True
+                            docs.insert(0, d_bw)
+                        else:
+                            for d_ex_b in docs:
+                                if canonicalize_url(str(d_ex_b.get("url", ""))) == cu_br:
+                                    d_ex_b["exact_bio_match"] = True
+                        break
+            except Exception:  # noqa: BLE001
+                continue
 
     # Official first-party docs fallback for role queries when fusion returned only third-party blogs/FAQs
     if (

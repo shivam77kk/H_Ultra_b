@@ -785,7 +785,7 @@ class Fetcher:
                     timeout=rem,
                 )
                 if r.status_code in {402, 429, 432}:
-                    _tavily_key_cooldown_until[t_key] = time.monotonic() + 600.0
+                    _tavily_key_cooldown_until[t_key] = time.monotonic() + (3600.0 if r.status_code == 432 else 600.0)
                     logger.warning("Tavily /extract key[%d] HTTP %s; rotating", idx, r.status_code)
                     continue
                 if r.status_code != 200:
@@ -930,7 +930,7 @@ class Fetcher:
                             timeout=min(5.5, rem),
                         )
                         if r.status_code in {402, 429, 432}:
-                            _tavily_key_cooldown_until[t_key] = time.monotonic() + 600.0
+                            _tavily_key_cooldown_until[t_key] = time.monotonic() + (3600.0 if r.status_code == 432 else 600.0)
                             logger.warning("Search backend 'tavily' key[%d] HTTP %s; rotating", idx, r.status_code)
                             last_err = httpx.HTTPStatusError("rate limited", request=r.request, response=r)
                             continue

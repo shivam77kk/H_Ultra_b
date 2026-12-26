@@ -397,7 +397,7 @@ class HybridRanker:
                 return True
             prim_court = [
                 i for i in (clean_orig or list(range(n)))
-                if re.search(r"(?:tile\.loc\.gov/.*?usrep|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|uscourts\.gov|govinfo\.gov/content/pkg/uscourts|caselaw\.findlaw\.com|app\.midpage\.ai|courtlistener\.com|justia\.com/cases)", str(docs[i].get("url", "")).lower())
+                if re.search(r"(?:tile\.loc\.gov/.*?usrep|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|uscourts\.gov|govinfo\.gov/content/pkg/uscourts|static\.case\.law/|caselaw\.findlaw\.com|app\.midpage\.ai|courtlistener\.com|justia\.com/cases)", str(docs[i].get("url", "")).lower())
                 and "/docketpdf/" not in str(docs[i].get("url", "")).lower()
                 and _docket_yr_ok(str(docs[i].get("url", "")).lower())
                 and (not party_tok or party_tok in f"{docs[i].get('title','')} {docs[i].get('url','')} {docs[i].get('text','')}".lower())
@@ -424,7 +424,7 @@ class HybridRanker:
                 # while keeping any explicit alt_legal_companion verified alongside a docket-verified opinion!
                 gov_court = [
                     i for i in prim_court
-                    if re.search(r"(?:uscourts\.gov|govinfo\.gov/content/pkg/uscourts|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|tile\.loc\.gov/.*?usrep)", str(docs[i].get("url", "")).lower())
+                    if re.search(r"(?:uscourts\.gov|govinfo\.gov/content/pkg/uscourts|static\.case\.law/|law\.cornell\.edu/supremecourt|supremecourt\.gov/opinions|tile\.loc\.gov/.*?usrep)", str(docs[i].get("url", "")).lower())
                     or docs[i].get("alt_legal_companion") is True
                 ]
                 clean_orig = gov_court or prim_court
