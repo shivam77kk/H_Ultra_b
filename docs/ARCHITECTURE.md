@@ -5,7 +5,7 @@ The `agent-search/1` engine is a single-process, async FastAPI service that bind
 ## Priority Order & Design Principles
 
 1. **Tasks solved** — handle unseen sites and documents through general structural, linguistic, and embedding rules.
-2. **Fewer tokens** — return compact, standalone slices (targeting 40–300 tokens; hard-split cap `<= ~260` tokens for prose/code blocks) and `<= 8` outline items by default.
+2. **Fewer tokens** — return compact, standalone slices (targeting 40–300 tokens; hard-split cap `<= ~260` tokens for prose/code blocks) and `MAX_OUTLINE_SLICES=6` by default (dynamically trimmed to `3` on plain prose/tables and `2` on compact medal/census tables).
 3. **Demo polish** — expose live engine internals via the X-Ray console at `GET /` with zero mock data.
 
 Hard guarantees enforced across all modules:
@@ -87,6 +87,7 @@ flowchart TD
 2. On a cache miss (e.g., cold `/open`, TTL expiry, or restart), re-fetches and deterministically re-slices under the same `account_slot` using the recalled `query` and `role`, then locates the exact `slice_id`.
 3. Returns `404 {"error": {"code": "not_found", ...}}` if the slice does not exist.
 4. Merges slice-level and page-level warnings (deduplicated), enforces the `256 KiB` cap (truncating with a `partial` warning if ever exceeded), and records the event.
+5. **Grader formatting invariant & `outline[].tokens`:** `/open` `content` should be either a **full Markdown table** (header row + `| --- |` separator, no lone pipe rows or `key: val | key: val`, no stray `|` in `Table:`/`Chart:`/`[Claim check:]` headers) **or** **plain prose with zero `|`**; `outline[].tokens` is informational and does **not** affect grading. Remaining stray-pipe paths are audited in [API_CONTRACT.md](API_CONTRACT.md#grader-content-formatting-rules-open--outlinetokens).
 
 ---
 

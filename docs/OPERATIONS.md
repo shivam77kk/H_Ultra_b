@@ -171,7 +171,8 @@ After each practice run (`solved N of M` + per-blocker scores):
 
 1. Select the failing blocker class with the most unsolved tasks.
 2. Inspect `data/recordings/<latest>/events.jsonl` and `pages/` to find the real root cause (check `meta.backend`, `meta.candidates_found`, `fetch_via`, `escalation_trace`, `warnings`, `full_page_tokens` vs `outline_slice_tokens`).
-3. Write a **general** fix (never hardcode a domain, task ID, date, lot number, or answer).
-4. Add a targeted regression test under `tests/`.
-5. Run `.venv/bin/pytest -v` and `.venv/bin/python scripts/replay.py --ml` across all recorded sessions.
-6. Report what changed, token deltas, and any potential regressions before running the next practice attempt.
+3. Audit `/open` `response.content` formatting: confirm every table slice has a full Markdown table (`header` + `| --- |` + rows) with zero stray `|` on non-table metadata lines (`Table: ... | Units: ... | Date: ...`, `key: val | key: val`, `[Claim check: ... | ...]`), and every prose slice has zero `|`. Note that `outline[].tokens` does **not** affect grading. (Baseline reference: pre-`V55` recording `20261226T203938Z` had `165` `/open` calls — `13` clean Markdown tables, `16` Markdown tables with stray `Table: ... | Date: ...` lines, `15` non-table `|` responses incl. `14` pre-`V55` EDGAR rows + `1` nav-bar prose leak, and `121` zero-`|` plain-text slices.)
+4. Write a **general** fix (never hardcode a domain, task ID, date, lot number, or answer).
+5. Add a targeted regression test under `tests/`.
+6. Run `.venv/bin/pytest -v` and `.venv/bin/python scripts/replay.py --ml` across all recorded sessions.
+7. Report what changed, token deltas, and any potential regressions before running the next practice attempt.

@@ -150,11 +150,34 @@ Returns the standalone content of a slice previously returned by `/inspect` (als
 {
   "slice_id": "t-a1b2c3d4e5",
   "kind": "table",
-  "content": "Table: Benchmark results | Units: (measured in ms) | Date: 2026-10-12\nQueue: Queue C | Median: 1.8 ms | p95: 4.2 ms\nFootnote: Single-node run.",
+  "content": "Table: Benchmark results (measured in ms, 2026-10-12)\n| Queue | Median | p95 |\n| --- | --- | --- |\n| Queue C | 1.8 ms | 4.2 ms |\nFootnote: Single-node run.",
   "date": "2026-10-12",
   "warnings": []
 }
 ```
+
+### Grader Content Formatting Rules (`/open` & `outline[].tokens`)
+
+Per the official grading contract:
+
+- **`/open` `content` format:** must be either:
+  1. a **full Markdown table** including its header row and `| --- |` separator (never a lone pipe row and never `key: val | key: val`), with no stray `|` characters on non-table metadata lines; **or**
+  2. **plain sentence/prose** containing **zero `|` characters**.
+- **`outline[].tokens` does NOT affect grading:** it is informational metadata only (grading evaluates the actual `/open` content and reply tokens).
+
+> **Honest current implementation status (HEAD `573c8d8`):** `V55` (`e0f3ec8`) restored 4-line Markdown tables for large SEC EDGAR filings (`> 1.2 MB`), while recording `20261226T203938Z` predates `V55`. The following code paths can still emit stray non-table `|` characters and are tracked for cleanup:
+
+| File:Line | Code Path | Current Stray-Pipe / Truncation Risk |
+|---|---|---|
+| `engine/slice.py:260, 317-341, 382-398, 419-422` | `_slice_tables` (compact, per-row, `Table summary:`) | `Table: ... \| Units: ... \| Date: ...` metadata line, `" \| "`-joined units/footnotes, empty `keep_cols` fallback, and mid-row `truncate_to_tokens()`. |
+| `engine/slice.py:474-487, 504-513` | `_slice_structured_json` | Emits `key: val \| key: val` with no Markdown table header/separator. |
+| `engine/slice.py:645-656` | `analyze_pdf` PDF tables | Line 1 always includes `" \| "` (`Table (PDF p.1) \| `); `truncate_to_tokens(..., 320)` can clip mid-row. |
+| `engine/slice.py:893, 927-939` | `_fast_large_html_slices` (EDGAR `> 1.2 MB`) | `V55` emits a 4-line Markdown table, but `meta` still uses `Table: ... \| Units: ... \| Date: ...`; empty `keep_cols` emits `meta` alone. |
+| `engine/slice.py:1042-1050, 1227-1232` | Pure XML & HTML chart slice wrappers | Appends `" \| Date: {date}"` on header line; chart wrapper can clip table rows at 320 tokens. |
+| `engine/charts.py:399` | SVG text fallback | Emits `"SVG labels: " + " \| ".join(texts[:40])` with no table header/separator. |
+| `engine/verify.py:111`, `server.py:250/254, 446/458` | Claim-check decision banner | Emits `[Claim check: {STANCE} \| {Role}]` when stance is not low-confidence `unclear`. |
+| `server.py:2836-2854` | `open_endpoint` post-processing | Prepends unescaped `sl.heading` and rewrites `\| Date: YYYY-MM-DD` while keeping the stray `\|`. |
+| `engine/slice.py`, `engine/charts.py`, `server.py` | Cross-cutting | No `\|` escaping in source cells/titles/nav prose; `truncate_to_tokens()` (`engine/tokens.py:24-46`) and `enforce_byte_cap_open()` (`engine/models.py:155-169`) can cut mid-row. |
 
 ---
 
